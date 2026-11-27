@@ -361,7 +361,9 @@ where
     // order `append_valid_slices` visits the valid rows in. A walk that runs out early hands back
     // its remainder, which the builder rejects as a byte-count mismatch.
     let mut values = ZstdValues::new(values);
-    builder.append_valid_slices(num_bytes, mask, |_| values.next_value())
+    // The frames keep each value's length prefix and the values after it in the same buffer, so
+    // all but the last few values can be copied in whole chunks.
+    builder.append_valid_padded_slices(num_bytes, mask, |_| values.next_padded_value())
 }
 
 /// Hands the decompressed frames to `builder` as data buffers with views built over them.
@@ -915,17 +917,27 @@ impl<'a> ZstdValues<'a> {
     /// prefix per value, so `k` of `n` values decoded leaves it still expecting the `n - k`
     /// prefixes the walk abandoned; the remainder covers those and more, or is empty only because
     /// the region ended exactly and the decoded bytes already fall short. Neither can add up.
-    fn next_value(&mut self) -> &'a [u8] {
+    ///
+    /// It is returned as its length and the rest of the region, which starts at the value, so a
+    /// caller can copy it in whole chunks that run past its end.
+    #[inline]
+    fn next_padded_value(&mut self) -> (usize, &'a [u8]) {
         let value_start = self.offset + size_of::<ViewLen>();
         let value = zstd_value_len(self.buffer, self.offset)
             .ok()
-            .and_then(|len| self.buffer.get(value_start..value_start.checked_add(len)?));
+            .and_then(|len| {
+                let rest = self.buffer.get(value_start..)?;
+                (len <= rest.len()).then_some((len, rest))
+            });
         match value {
-            Some(value) => {
-                self.offset = value_start + value.len();
-                value
+            Some((len, rest)) => {
+                self.offset = value_start + len;
+                (len, rest)
             }
-            None => &self.buffer[self.offset..],
+            None => {
+                let rest = &self.buffer[self.offset..];
+                (rest.len(), rest)
+            }
         }
     }
 }

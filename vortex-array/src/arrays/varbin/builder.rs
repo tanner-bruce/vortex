@@ -41,6 +41,10 @@ use crate::match_each_integer_ptype;
 use crate::scalar::Scalar;
 use crate::validity::Validity;
 
+/// The chunk [`VarBinBuilder::append_valid_padded_slices`] copies values in, and the most it
+/// writes past a value's end.
+pub const PADDED_COPY_CHUNK: usize = 16;
+
 /// Builder for [`VarBinArray`] values with `O`-typed offsets.
 ///
 /// This is the offset-based counterpart to
@@ -338,6 +342,115 @@ impl<O: OffsetBuilderPType> VarBinBuilder<O> {
                 Err(error)
             }
         }
+    }
+
+    /// Appends `validity.len()` values like [`Self::append_valid_slices`], for values that sit
+    /// inside a larger readable buffer.
+    ///
+    /// `value` is called once per valid row in ascending row order. It returns the value's length
+    /// and a slice that starts at the value and may run past it. Where that slice holds the value
+    /// rounded up to [`PADDED_COPY_CHUNK`] bytes, the value is copied in whole chunks: the copy
+    /// writes up to one chunk past the value's end, into storage the next value overwrites or
+    /// headroom past the last one. That keeps short values off a `memcpy` call per value. A
+    /// slice too short for that falls back to an exact copy, and the lengths must still total
+    /// `num_bytes`.
+    pub fn append_valid_padded_slices<'a, F>(
+        &mut self,
+        num_bytes: usize,
+        validity: &Mask,
+        mut value: F,
+    ) -> VortexResult<()>
+    where
+        F: FnMut(usize) -> (usize, &'a [u8]),
+        usize: AsPrimitive<O>,
+    {
+        let count = validity.len();
+        let data_start = self.data.len();
+        let offsets_len = self.offsets.len();
+        self.check_offset_limit(data_start, num_bytes)?;
+        let Some(capacity) = num_bytes.checked_add(PADDED_COPY_CHUNK) else {
+            vortex_bail!("Byte count overflow: {num_bytes} + {PADDED_COPY_CHUNK}");
+        };
+        self.offsets.reserve(count);
+        self.data.reserve(capacity);
+
+        // Disjoint field borrows, as in `gather_valid_slices`.
+        let Self { offsets, data, .. } = self;
+        let spare = &mut offsets.spare_capacity_mut()[..count];
+        let bytes = &mut data.spare_capacity_mut()[..capacity];
+        let mut written = 0usize;
+        let mut overrun = false;
+        // Copies one value and returns the end offset to store. A value that would pass
+        // `num_bytes` stops the copy, so no write leaves the reserved storage.
+        let mut copy = |row: usize| -> usize {
+            if overrun {
+                return data_start + written;
+            }
+            let (len, source) = value(row);
+            let end = match written.checked_add(len) {
+                Some(end) if end <= num_bytes => end,
+                _ => {
+                    overrun = true;
+                    return data_start + written;
+                }
+            };
+            let padded = len.next_multiple_of(PADDED_COPY_CHUNK);
+            // `end <= num_bytes`, so `written + padded < num_bytes + PADDED_COPY_CHUNK`.
+            if let Some(source) = source.get(..padded) {
+                for (to, from) in bytes[written..written + padded]
+                    .chunks_exact_mut(PADDED_COPY_CHUNK)
+                    .zip(source.chunks_exact(PADDED_COPY_CHUNK))
+                {
+                    for (to, from) in to.iter_mut().zip(from) {
+                        to.write(*from);
+                    }
+                }
+            } else if let Some(source) = source.get(..len) {
+                for (to, from) in bytes[written..end].iter_mut().zip(source) {
+                    to.write(*from);
+                }
+            } else {
+                overrun = true;
+                return data_start + written;
+            }
+            written = end;
+            data_start + written
+        };
+
+        match validity.bit_buffer() {
+            AllOr::All => {
+                for (row, slot) in spare.iter_mut().enumerate() {
+                    slot.write(copy(row).as_());
+                }
+            }
+            AllOr::None => {
+                spare.fill(MaybeUninit::new(data_start.as_()));
+            }
+            AllOr::Some(bits) => {
+                let mut row = 0;
+                let mut end = data_start;
+                bits.for_each_set_index(|index| {
+                    spare[row..index].fill(MaybeUninit::new(end.as_()));
+                    end = copy(index);
+                    spare[index].write(end.as_());
+                    row = index + 1;
+                });
+                spare[row..].fill(MaybeUninit::new(end.as_()));
+            }
+        }
+        vortex_ensure!(
+            !overrun && written == num_bytes,
+            "Value slices byte count does not match expected byte count",
+        );
+
+        // SAFETY: `copy` initialized the first `written == num_bytes` spare bytes, and every
+        // branch above initialized all `count` spare offset slots.
+        unsafe {
+            data.set_len(data_start + num_bytes);
+            offsets.set_len(offsets_len + count);
+        }
+        self.append_validity(validity);
+        Ok(())
     }
 
     /// Appends a [`VarBinArray`], reusing its offsets instead of walking its values.
@@ -961,6 +1074,81 @@ mod tests {
         let result = builder.append_valid_slices(6, &validity, |_| {
             next += 1;
             values[next - 1]
+        });
+
+        assert!(result.is_err());
+        assert_eq!(builder.offsets.len(), 1);
+        assert!(builder.data.is_empty());
+        assert_eq!(builder.validity.len(), 0);
+    }
+
+    /// The chunked copy lands the same bytes, offsets and validity as the exact one, both where
+    /// a value's chunks fit in the source and at the source's end where they do not.
+    #[rstest]
+    #[case::all_valid(Mask::new_true(40))]
+    #[case::some_valid(Mask::from_iter((0..60).map(|row| row % 3 != 1)))]
+    fn append_valid_padded_slices_matches_exact_copies(#[case] validity: Mask) {
+        // Values of every length 0..40 packed back to back, as in a decompressed frame.
+        let lengths = (0..validity.true_count())
+            .map(|value| value % 40)
+            .collect::<Vec<_>>();
+        let source = (0..lengths.iter().sum::<usize>())
+            .map(|byte| u8::try_from(byte % 251).unwrap_or(0))
+            .collect::<Vec<_>>();
+        let starts = lengths
+            .iter()
+            .scan(0, |start, len| {
+                let value = *start;
+                *start += len;
+                Some(value)
+            })
+            .collect::<Vec<_>>();
+        let num_bytes = source.len();
+        let new = || {
+            VarBinBuilder::<i32>::new_in(
+                DType::Utf8(Nullable),
+                vortex_buffer::BufferAllocatorRef::static_ref(),
+            )
+        };
+
+        let mut exact = new();
+        let mut next = 0;
+        exact
+            .append_valid_slices(num_bytes, &validity, |_| {
+                next += 1;
+                &source[starts[next - 1]..starts[next - 1] + lengths[next - 1]]
+            })
+            .unwrap();
+        let mut padded = new();
+        let mut next = 0;
+        padded
+            .append_valid_padded_slices(num_bytes, &validity, |_| {
+                next += 1;
+                (lengths[next - 1], &source[starts[next - 1]..])
+            })
+            .unwrap();
+
+        assert_eq!(padded.data.as_slice(), exact.data.as_slice());
+        assert_eq!(padded.offsets.as_slice(), exact.offsets.as_slice());
+        assert_eq!(padded.validity.len(), exact.validity.len());
+    }
+
+    /// Lengths that pass the declared byte count are rejected and leave the builder as it was.
+    #[test]
+    fn append_valid_padded_slices_rejects_a_byte_count_mismatch() {
+        let mut builder = VarBinBuilder::<i32>::new_in(
+            DType::Utf8(Nullable),
+            vortex_buffer::BufferAllocatorRef::static_ref(),
+        );
+        let source = b"fooquux";
+        let mut next = 0;
+        let result = builder.append_valid_padded_slices(6, &Mask::new_true(2), |_| {
+            next += 1;
+            if next == 1 {
+                (3, source.as_slice())
+            } else {
+                (4, &source[3..])
+            }
         });
 
         assert!(result.is_err());
