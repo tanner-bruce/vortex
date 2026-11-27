@@ -192,6 +192,19 @@ impl Footer {
         }))
     }
 
+    /// [`Self::with_fresh_root`] under `session`: the fresh root and every layout node it builds
+    /// use `session` and its layout registry instead of the session this footer was parsed
+    /// with, so a footer kept across opens does not hold or share the first opener's session.
+    pub fn with_fresh_root_in(&self, session: &VortexSession) -> VortexResult<Option<Self>> {
+        let Some(root_layout) = self.root_layout.rebuild_uncached_in(session).transpose()? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            root_layout,
+            ..self.clone()
+        }))
+    }
+
     /// Returns the root [`LayoutRef`] of the file.
     pub fn layout(&self) -> &LayoutRef {
         &self.root_layout

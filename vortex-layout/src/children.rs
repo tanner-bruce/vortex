@@ -25,6 +25,7 @@ use crate::flatbuffers::layout as fbl;
 use crate::layouts::foreign::new_foreign_layout;
 use crate::segments::SegmentId;
 use crate::session::LayoutRegistry;
+use crate::session::LayoutSessionExt;
 
 /// Abstract way of accessing the children of a layout.
 ///
@@ -60,6 +61,16 @@ pub trait LayoutChildren: 'static + Send + Sync {
     /// Struct leaves the new cache empty; Zoned populates it eagerly during deserialization.
     /// Returns `None` when these children are not flatbuffer-backed.
     fn rebuild_owner(&self, _dtype: &DType) -> Option<VortexResult<LayoutRef>> {
+        None
+    }
+
+    /// [`Self::rebuild_owner`] under `session`: the rebuilt node and every child it later builds
+    /// use `session` and its layout registry instead of the ones these children were parsed with.
+    fn rebuild_owner_in(
+        &self,
+        _dtype: &DType,
+        _session: &VortexSession,
+    ) -> Option<VortexResult<LayoutRef>> {
         None
     }
 
@@ -121,6 +132,13 @@ impl LayoutChildren for Arc<dyn LayoutChildren> {
     }
     fn rebuild_owner(&self, dtype: &DType) -> Option<VortexResult<LayoutRef>> {
         self.as_ref().rebuild_owner(dtype)
+    }
+    fn rebuild_owner_in(
+        &self,
+        dtype: &DType,
+        session: &VortexSession,
+    ) -> Option<VortexResult<LayoutRef>> {
+        self.as_ref().rebuild_owner_in(dtype, session)
     }
     fn cached_children(&self) -> usize {
         self.as_ref().cached_children()
@@ -399,6 +417,19 @@ impl ViewedLayoutChildren {
 impl LayoutChildren for ViewedLayoutChildren {
     fn rebuild_owner(&self, dtype: &DType) -> Option<VortexResult<LayoutRef>> {
         Some(self.build_layout(self.flatbuffer(), dtype))
+    }
+
+    fn rebuild_owner_in(
+        &self,
+        dtype: &DType,
+        session: &VortexSession,
+    ) -> Option<VortexResult<LayoutRef>> {
+        let in_session = Self {
+            layouts: session.layouts().registry().clone(),
+            session: session.clone(),
+            ..self.clone()
+        };
+        Some(in_session.build_layout(in_session.flatbuffer(), dtype))
     }
 
     fn to_arc(&self) -> Arc<dyn LayoutChildren> {
