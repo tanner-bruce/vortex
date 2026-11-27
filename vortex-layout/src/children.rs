@@ -239,12 +239,21 @@ impl ViewedLayoutChildren {
             .into_boxed_slice()
             .into();
         // Unknown encodings conservatively have no traits so callers fall back to
-        // materializing the child.
+        // materializing the child. Siblings usually share one encoding tag (a chunked column's
+        // chunks are all Flat), so the bits of the last tag seen are reused: one registry lookup
+        // per run of equal tags instead of one per child.
+        let mut last: Option<(u16, u8)> = None;
         let traits = fb_children
             .iter()
             .map(|child| {
-                layout_read_ctx
-                    .resolve(child.encoding())
+                let tag = child.encoding();
+                if let Some((seen, bits)) = last
+                    && seen == tag
+                {
+                    return bits;
+                }
+                let bits = layout_read_ctx
+                    .resolve(tag)
                     .and_then(|encoding_id| layouts.get(&encoding_id))
                     .map_or(0, |encoding| {
                         let mut bits = 0;
@@ -255,7 +264,9 @@ impl ViewedLayoutChildren {
                             bits |= ChildTraits::PRUNING_PASSTHROUGH;
                         }
                         bits
-                    })
+                    });
+                last = Some((tag, bits));
+                bits
             })
             .collect::<Arc<[u8]>>();
         Self {
