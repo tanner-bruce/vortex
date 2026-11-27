@@ -45,6 +45,64 @@ use crate::validity::Validity;
 /// writes past a value's end.
 pub const PADDED_COPY_CHUNK: usize = 16;
 
+/// The byte side of [`VarBinBuilder::append_valid_padded_slices`]: copies values back to back
+/// into `bytes`, which holds `num_bytes` plus [`PADDED_COPY_CHUNK`] of headroom.
+struct PaddedCopy<'b> {
+    bytes: &'b mut [MaybeUninit<u8>],
+    written: usize,
+    num_bytes: usize,
+    /// Set once a value would pass `num_bytes` or its source is shorter than its length; every
+    /// later value is then skipped, so no write leaves `bytes`.
+    overrun: bool,
+}
+
+impl PaddedCopy<'_> {
+    /// Copies one value of `len` bytes from the front of `source` and returns the bytes written
+    /// so far. Kept inline so the per-value loop holds the copy rather than a call.
+    #[inline(always)]
+    fn push(&mut self, len: usize, source: &[u8]) -> usize {
+        let written = self.written;
+        let end = match written.checked_add(len) {
+            Some(end) if !self.overrun && end <= self.num_bytes => end,
+            _ => {
+                self.overrun = true;
+                return written;
+            }
+        };
+        let padded = len.next_multiple_of(PADDED_COPY_CHUNK);
+        // Memory safety: both sides are bounds-checked slices, so no read leaves `source` and no
+        // write leaves `bytes`. A chunked copy happens only when `source` holds `padded` bytes;
+        // the last values of a buffer, which do not, take the exact copy below. `end <=
+        // num_bytes`, so `written + padded < num_bytes + PADDED_COPY_CHUNK`, the length of `bytes`.
+        if let Some(source) = source.get(..padded) {
+            for (to, from) in self.bytes[written..written + padded]
+                .chunks_exact_mut(PADDED_COPY_CHUNK)
+                .zip(source.chunks_exact(PADDED_COPY_CHUNK))
+            {
+                // SAFETY: `chunks_exact` makes both chunks exactly `PADDED_COPY_CHUNK` bytes long,
+                // and they come from distinct buffers. The constant length makes this one vector
+                // load and store rather than a call.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        from.as_ptr(),
+                        to.as_mut_ptr().cast::<u8>(),
+                        PADDED_COPY_CHUNK,
+                    );
+                }
+            }
+        } else if let Some(source) = source.get(..len) {
+            for (to, from) in self.bytes[written..end].iter_mut().zip(source) {
+                to.write(*from);
+            }
+        } else {
+            self.overrun = true;
+            return written;
+        }
+        self.written = end;
+        end
+    }
+}
+
 /// Builder for [`VarBinArray`] values with `O`-typed offsets.
 ///
 /// This is the offset-based counterpart to
@@ -378,46 +436,15 @@ impl<O: OffsetBuilderPType> VarBinBuilder<O> {
         let Self { offsets, data, .. } = self;
         let spare = &mut offsets.spare_capacity_mut()[..count];
         let bytes = &mut data.spare_capacity_mut()[..capacity];
-        let mut written = 0usize;
-        let mut overrun = false;
-        // Copies one value and returns the end offset to store. A value that would pass
-        // `num_bytes` stops the copy, so no write leaves the reserved storage.
+        let mut copier = PaddedCopy {
+            bytes,
+            written: 0,
+            num_bytes,
+            overrun: false,
+        };
         let mut copy = |row: usize| -> usize {
-            if overrun {
-                return data_start + written;
-            }
             let (len, source) = value(row);
-            let end = match written.checked_add(len) {
-                Some(end) if end <= num_bytes => end,
-                _ => {
-                    overrun = true;
-                    return data_start + written;
-                }
-            };
-            let padded = len.next_multiple_of(PADDED_COPY_CHUNK);
-            // Memory safety: both sides are bounds-checked slices, so no read leaves `source`
-            // and no write leaves the reserved storage. A chunked copy happens only when
-            // `source` holds `padded` bytes; the last values of a buffer, which do not, take the
-            // exact copy below. `end <= num_bytes`, so `written + padded < capacity`.
-            if let Some(source) = source.get(..padded) {
-                for (to, from) in bytes[written..written + padded]
-                    .chunks_exact_mut(PADDED_COPY_CHUNK)
-                    .zip(source.chunks_exact(PADDED_COPY_CHUNK))
-                {
-                    for (to, from) in to.iter_mut().zip(from) {
-                        to.write(*from);
-                    }
-                }
-            } else if let Some(source) = source.get(..len) {
-                for (to, from) in bytes[written..end].iter_mut().zip(source) {
-                    to.write(*from);
-                }
-            } else {
-                overrun = true;
-                return data_start + written;
-            }
-            written = end;
-            data_start + written
+            data_start + copier.push(len, source)
         };
 
         match validity.bit_buffer() {
@@ -442,11 +469,11 @@ impl<O: OffsetBuilderPType> VarBinBuilder<O> {
             }
         }
         vortex_ensure!(
-            !overrun && written == num_bytes,
+            !copier.overrun && copier.written == num_bytes,
             "Value slices byte count does not match expected byte count",
         );
 
-        // SAFETY: `copy` initialized the first `written == num_bytes` spare bytes, and every
+        // SAFETY: `copier` initialized the first `written == num_bytes` spare bytes, and every
         // branch above initialized all `count` spare offset slots.
         unsafe {
             data.set_len(data_start + num_bytes);
