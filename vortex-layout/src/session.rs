@@ -62,6 +62,15 @@ impl LayoutSession {
         &self.registry
     }
 
+    /// A session with no layout encodings registered.
+    #[cfg(test)]
+    pub(crate) fn empty() -> Self {
+        Self {
+            registry: LayoutRegistry::default(),
+            serializers: LayoutRegistry::default(),
+        }
+    }
+
     fn serializer(&self, id: &LayoutId) -> Option<LayoutPluginRef> {
         self.serializers.get(id)
     }

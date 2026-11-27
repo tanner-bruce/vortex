@@ -278,6 +278,10 @@ pub trait DynLayout: 'static + Send + Sync + Debug {
     fn dyn_rebuild_uncached(&self) -> Option<VortexResult<LayoutRef>> {
         None
     }
+    /// [`Self::dyn_rebuild_uncached`] under `session` and its layout registry.
+    fn dyn_rebuild_uncached_in(&self, _session: &VortexSession) -> Option<VortexResult<LayoutRef>> {
+        None
+    }
 
     /// Number of populated child-cache entries, where supported.
     fn dyn_cached_children(&self) -> usize {
@@ -365,6 +369,10 @@ impl<V: VTable> DynLayout for Layout<V> {
 
     fn dyn_rebuild_uncached(&self) -> Option<VortexResult<LayoutRef>> {
         self.inner.children.rebuild_owner(self.dtype())
+    }
+
+    fn dyn_rebuild_uncached_in(&self, session: &VortexSession) -> Option<VortexResult<LayoutRef>> {
+        self.inner.children.rebuild_owner_in(self.dtype(), session)
     }
 
     fn dyn_cached_children(&self) -> usize {
@@ -527,6 +535,12 @@ impl dyn DynLayout + '_ {
     /// Returns `None` for layouts whose children are not flatbuffer-backed.
     pub fn rebuild_uncached(&self) -> Option<VortexResult<LayoutRef>> {
         self.dyn_rebuild_uncached()
+    }
+
+    /// [`Self::rebuild_uncached`] under `session`: the rebuilt node and every child it builds
+    /// use `session` and its layout registry, not the session this node was parsed with.
+    pub fn rebuild_uncached_in(&self, session: &VortexSession) -> Option<VortexResult<LayoutRef>> {
+        self.dyn_rebuild_uncached_in(session)
     }
 
     /// Number of populated immediate child cache entries.
