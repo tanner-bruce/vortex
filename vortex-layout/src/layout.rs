@@ -317,6 +317,12 @@ pub trait DynLayout: 'static + Send + Sync + Debug {
     fn dyn_is_indivisible(&self) -> bool {
         false
     }
+
+    /// Returns `true` if this layout's readers return their input mask from pruning evaluation
+    /// unchanged (see [`crate::VTable::is_pruning_passthrough`]).
+    fn dyn_is_pruning_passthrough(&self) -> bool {
+        false
+    }
 }
 
 impl<V: VTable> DynLayout for Layout<V> {
@@ -434,6 +440,10 @@ impl<V: VTable> DynLayout for Layout<V> {
 
     fn dyn_is_indivisible(&self) -> bool {
         self.vtable().is_indivisible()
+    }
+
+    fn dyn_is_pruning_passthrough(&self) -> bool {
+        self.vtable().is_pruning_passthrough()
     }
 }
 

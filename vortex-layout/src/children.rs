@@ -81,6 +81,16 @@ pub trait LayoutChildren: 'static + Send + Sync {
     fn child_is_indivisible(&self, _idx: usize) -> bool {
         false
     }
+
+    /// Returns `true` if the child at `idx` is known — without materializing it — to return its
+    /// input mask from pruning evaluation unchanged (see
+    /// [`VTable::is_pruning_passthrough`](crate::VTable::is_pruning_passthrough)).
+    ///
+    /// Implementations must conservatively return `false` when answering would require
+    /// materializing the child.
+    fn child_is_pruning_passthrough(&self, _idx: usize) -> bool {
+        false
+    }
 }
 
 impl Debug for dyn LayoutChildren {
@@ -127,6 +137,10 @@ impl LayoutChildren for Arc<dyn LayoutChildren> {
     fn child_is_indivisible(&self, idx: usize) -> bool {
         self.as_ref().child_is_indivisible(idx)
     }
+
+    fn child_is_pruning_passthrough(&self, idx: usize) -> bool {
+        self.as_ref().child_is_pruning_passthrough(idx)
+    }
 }
 
 /// An implementation of [`LayoutChildren`] for in-memory owned children.
@@ -172,6 +186,10 @@ impl LayoutChildren for OwnedLayoutChildren {
     fn child_is_indivisible(&self, idx: usize) -> bool {
         self.0[idx].dyn_is_indivisible()
     }
+
+    fn child_is_pruning_passthrough(&self, idx: usize) -> bool {
+        self.0[idx].dyn_is_pruning_passthrough()
+    }
 }
 
 #[derive(Clone)]
@@ -184,9 +202,18 @@ pub(crate) struct ViewedLayoutChildren {
     allow_unknown: bool,
     session: VortexSession,
     cache: Arc<[OnceCell<LayoutRef>]>,
-    /// Per-child answers to [`LayoutChildren::child_is_indivisible`], precomputed at
-    /// construction from the flatbuffer encoding tags alone.
-    indivisible: Arc<[bool]>,
+    /// Per-child [`ChildTraits`] bits, the answers to [`LayoutChildren::child_is_indivisible`]
+    /// and [`LayoutChildren::child_is_pruning_passthrough`], precomputed at construction from
+    /// the flatbuffer encoding tags alone.
+    traits: Arc<[u8]>,
+}
+
+/// Bits of [`ViewedLayoutChildren::traits`].
+struct ChildTraits;
+
+impl ChildTraits {
+    const INDIVISIBLE: u8 = 1;
+    const PRUNING_PASSTHROUGH: u8 = 1 << 1;
 }
 
 impl ViewedLayoutChildren {
@@ -211,17 +238,26 @@ impl ViewedLayoutChildren {
         let cache = vec![OnceCell::new(); fb_children.len()]
             .into_boxed_slice()
             .into();
-        // Unknown encodings are conservatively not indivisible so callers fall back to
+        // Unknown encodings conservatively have no traits so callers fall back to
         // materializing the child.
-        let indivisible = fb_children
+        let traits = fb_children
             .iter()
             .map(|child| {
                 layout_read_ctx
                     .resolve(child.encoding())
                     .and_then(|encoding_id| layouts.get(&encoding_id))
-                    .is_some_and(|encoding| encoding.is_indivisible())
+                    .map_or(0, |encoding| {
+                        let mut bits = 0;
+                        if encoding.is_indivisible() {
+                            bits |= ChildTraits::INDIVISIBLE;
+                        }
+                        if encoding.is_pruning_passthrough() {
+                            bits |= ChildTraits::PRUNING_PASSTHROUGH;
+                        }
+                        bits
+                    })
             })
-            .collect::<Arc<[bool]>>();
+            .collect::<Arc<[u8]>>();
         Self {
             flatbuffer,
             flatbuffer_loc,
@@ -231,7 +267,7 @@ impl ViewedLayoutChildren {
             allow_unknown,
             session,
             cache,
-            indivisible,
+            traits,
         }
     }
 
@@ -430,6 +466,14 @@ impl LayoutChildren for ViewedLayoutChildren {
     }
 
     fn child_is_indivisible(&self, idx: usize) -> bool {
-        self.indivisible.get(idx).copied().unwrap_or(false)
+        self.traits
+            .get(idx)
+            .is_some_and(|bits| bits & ChildTraits::INDIVISIBLE != 0)
+    }
+
+    fn child_is_pruning_passthrough(&self, idx: usize) -> bool {
+        self.traits
+            .get(idx)
+            .is_some_and(|bits| bits & ChildTraits::PRUNING_PASSTHROUGH != 0)
     }
 }

@@ -361,6 +361,15 @@ impl LazyReaderChildren {
         }
     }
 
+    /// Number of child readers constructed so far.
+    #[cfg(test)]
+    pub(crate) fn built(&self) -> usize {
+        self.cache
+            .iter()
+            .filter(|reader| reader.get().is_some())
+            .count()
+    }
+
     /// Return the child reader at `idx`, constructing it on first access.
     pub fn get(&self, idx: usize) -> VortexResult<&LayoutReaderRef> {
         if idx >= self.cache.len() {

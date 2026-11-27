@@ -74,6 +74,11 @@ impl VTable for Flat {
         true
     }
 
+    /// Flat layouts hold no statistics: their readers return the pruning mask unchanged.
+    fn is_pruning_passthrough(&self) -> bool {
+        true
+    }
+
     fn metadata(layout: &Layout<Self>) -> Self::Metadata {
         ProstMetadata(FlatLayoutMetadata {
             array_encoding_tree: layout.array_tree.as_ref().map(|bytes| bytes.to_vec()),

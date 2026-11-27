@@ -45,17 +45,45 @@ pub struct ChunkedReader {
     /// Lazily computed classification of which chunks register no interior splits, letting
     /// [`ChunkedReader::register_splits`] avoid materializing those chunks' readers.
     chunk_skips: OnceCell<ChunkSkips>,
+    /// Lazily computed classification of which chunks return their input mask from pruning
+    /// evaluation, letting [`ChunkedReader::pruning_evaluation`] avoid materializing those
+    /// chunks' readers.
+    chunk_pruning_skips: OnceCell<ChunkSkips>,
 }
 
-/// Which chunks of a chunked layout are known to register no interior splits.
+/// Which chunks of a chunked layout a traversal can skip without materializing them.
 enum ChunkSkips {
-    /// Every chunk end is a split boundary and no chunk has interior splits (e.g. all-flat
-    /// chunks): splits come straight from the chunk offsets.
+    /// Every chunk can be skipped (e.g. all-flat chunks).
     All,
     /// No chunk can be skipped.
     None,
     /// Per-chunk answers.
     Mixed(Box<[bool]>),
+}
+
+impl ChunkSkips {
+    /// Classify the chunks by `skip`, which must answer without materializing the chunk.
+    fn classify(nchildren: usize, skip: impl Fn(usize) -> bool) -> Self {
+        if nchildren == 0 {
+            return Self::All;
+        }
+        let skips = (0..nchildren).map(skip).collect::<Box<[bool]>>();
+        if skips.iter().all(|&skip| skip) {
+            Self::All
+        } else if skips.iter().all(|&skip| !skip) {
+            Self::None
+        } else {
+            Self::Mixed(skips)
+        }
+    }
+
+    fn skips(&self, chunk_idx: usize) -> bool {
+        match self {
+            Self::All => true,
+            Self::None => false,
+            Self::Mixed(skips) => skips[chunk_idx],
+        }
+    }
 }
 
 static UNKNOWN: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("chunked-child"));
@@ -100,6 +128,7 @@ impl ChunkedReader {
             name,
             lazy_children,
             chunk_skips: OnceCell::new(),
+            chunk_pruning_skips: OnceCell::new(),
         }
     }
 
@@ -113,21 +142,20 @@ impl ChunkedReader {
     fn chunk_skips(&self) -> &ChunkSkips {
         self.chunk_skips.get_or_init(|| {
             let children = self.layout.children();
-            let nchildren = self.layout.nchildren();
-            if nchildren == 0 {
-                return ChunkSkips::All;
-            }
+            ChunkSkips::classify(self.layout.nchildren(), |idx| {
+                children.child_is_indivisible(idx)
+            })
+        })
+    }
 
-            let skips = (0..nchildren)
-                .map(|idx| children.child_is_indivisible(idx))
-                .collect::<Box<[bool]>>();
-            if skips.iter().all(|&skip| skip) {
-                ChunkSkips::All
-            } else if skips.iter().all(|&skip| !skip) {
-                ChunkSkips::None
-            } else {
-                ChunkSkips::Mixed(skips)
-            }
+    /// Classify which chunks are known to return their input mask from pruning evaluation,
+    /// without materializing any chunk layouts or readers.
+    fn chunk_pruning_skips(&self) -> &ChunkSkips {
+        self.chunk_pruning_skips.get_or_init(|| {
+            let children = self.layout.children();
+            ChunkSkips::classify(self.layout.nchildren(), |idx| {
+                children.child_is_pruning_passthrough(idx)
+            })
         })
     }
 
@@ -266,12 +294,7 @@ impl LayoutReader for ChunkedReader {
 
             // Children without interior splits (e.g. flat) would only re-register this chunk's
             // end boundary, so skip materializing a layout and reader for them.
-            let skip_child = match chunk_skips {
-                ChunkSkips::All => true,
-                ChunkSkips::None => false,
-                ChunkSkips::Mixed(skips) => skips[chunk_idx],
-            };
-            if !skip_child {
+            if !chunk_skips.skips(chunk_idx) {
                 let child = self.chunk_reader(chunk_idx)?;
                 let child_row_offset = row_offset
                     .checked_add(chunk_start)
@@ -302,9 +325,23 @@ impl LayoutReader for ChunkedReader {
             return Ok(MaskFuture::ready(mask));
         }
 
+        // Fast path: every chunk returns its slice of the mask unchanged (e.g. all-flat
+        // chunks), so their concatenation is the mask itself — no chunk layouts or readers
+        // needed.
+        let pruning_skips = self.chunk_pruning_skips();
+        if matches!(pruning_skips, ChunkSkips::All) {
+            return Ok(MaskFuture::ready(mask));
+        }
+
         let mut chunk_evals = vec![];
 
         for (chunk_idx, _, chunk_range, mask_range) in self.ranges(row_range) {
+            // A pass-through chunk would return this slice unchanged, so skip materializing a
+            // layout and reader for it.
+            if pruning_skips.skips(chunk_idx) {
+                chunk_evals.push(MaskFuture::ready(mask.slice(mask_range)));
+                continue;
+            }
             let chunk_reader = self.chunk_reader(chunk_idx)?;
             let chunk_eval = chunk_reader
                 .pruning_evaluation(&chunk_range, expr, mask.slice(mask_range))
@@ -460,6 +497,7 @@ mod test {
     use vortex_mask::Mask;
     use vortex_session::registry::ReadContext;
 
+    use super::ChunkedReader;
     use crate::LayoutRef;
     use crate::LayoutStrategy;
     use crate::OwnedLayoutChildren;
@@ -625,6 +663,79 @@ mod test {
     ) {
         let result = evaluate(layout, MaskFuture::ready(Mask::new_false(9)));
         assert_eq!(result.len(), 0);
+    }
+
+    /// Prune `layout` over `row_range` with `mask`, returning the mask and how many chunk
+    /// readers the evaluation built.
+    fn prune(layout: &LayoutRef, row_range: std::ops::Range<u64>, mask: Mask) -> (Mask, usize) {
+        block_on(|_h| async {
+            let reader = layout
+                .new_reader(
+                    "".into(),
+                    Arc::new(TestSegments::default()),
+                    &SESSION,
+                    &Default::default(),
+                )
+                .unwrap();
+            let expr = root().bind(reader.dtype()).unwrap();
+            let pruned = reader
+                .pruning_evaluation(&row_range, &expr, mask)
+                .unwrap()
+                .await
+                .unwrap();
+            let chunked = reader.as_any().downcast_ref::<ChunkedReader>().unwrap();
+            (pruned, chunked.lazy_children.built())
+        })
+    }
+
+    #[rstest]
+    fn test_flat_chunks_prune_to_the_input_mask_without_readers(
+        #[from(chunked_layout)] (_, layout): (Arc<dyn SegmentSource>, LayoutRef),
+    ) {
+        let mask = Mask::from_indices(7, vec![0, 3, 6]);
+        let (pruned, built) = prune(&layout, 1..8, mask.clone());
+        assert_eq!(pruned, mask);
+        assert_eq!(built, 0);
+    }
+
+    #[rstest]
+    #[case(0..20, Mask::from_indices(20, vec![1, 6, 12, 19]), 1)]
+    #[case(0..5, Mask::from_indices(5, vec![1]), 0)]
+    #[case(3..12, Mask::from_indices(9, vec![0, 4, 8]), 1)]
+    fn test_mixed_chunks_build_readers_only_for_chunks_not_known_to_pass_through(
+        #[case] row_range: std::ops::Range<u64>,
+        #[case] mask: Mask,
+        #[case] expected_built: usize,
+    ) {
+        let dtype = DType::Primitive(PType::U8, NonNullable);
+        let ctx = ReadContext::new([]);
+        let flat = |row_count, segment_id| {
+            FlatLayout::new(
+                row_count,
+                dtype.clone(),
+                SegmentId::from(segment_id),
+                ctx.clone(),
+            )
+            .into_layout()
+        };
+        // A flat chunk, a chunked chunk of two flat chunks, and a flat chunk: rows 0..5,
+        // 5..15 and 15..20.
+        let nested = ChunkedLayout::new(
+            10,
+            dtype.clone(),
+            OwnedLayoutChildren::layout_children(vec![flat(5, 1), flat(5, 2)]),
+        )
+        .into_layout();
+        let layout = ChunkedLayout::new(
+            20,
+            dtype.clone(),
+            OwnedLayoutChildren::layout_children(vec![flat(5, 0), nested, flat(5, 3)]),
+        )
+        .into_layout();
+
+        let (pruned, built) = prune(&layout, row_range, mask.clone());
+        assert_eq!(pruned, mask);
+        assert_eq!(built, expected_built);
     }
 
     #[rstest]
