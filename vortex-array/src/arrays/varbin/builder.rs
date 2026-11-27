@@ -395,7 +395,10 @@ impl<O: OffsetBuilderPType> VarBinBuilder<O> {
                 }
             };
             let padded = len.next_multiple_of(PADDED_COPY_CHUNK);
-            // `end <= num_bytes`, so `written + padded < num_bytes + PADDED_COPY_CHUNK`.
+            // Memory safety: both sides are bounds-checked slices, so no read leaves `source`
+            // and no write leaves the reserved storage. A chunked copy happens only when
+            // `source` holds `padded` bytes; the last values of a buffer, which do not, take the
+            // exact copy below. `end <= num_bytes`, so `written + padded < capacity`.
             if let Some(source) = source.get(..padded) {
                 for (to, from) in bytes[written..written + padded]
                     .chunks_exact_mut(PADDED_COPY_CHUNK)
@@ -1131,6 +1134,43 @@ mod tests {
         assert_eq!(padded.data.as_slice(), exact.data.as_slice());
         assert_eq!(padded.offsets.as_slice(), exact.offsets.as_slice());
         assert_eq!(padded.validity.len(), exact.validity.len());
+    }
+
+    /// Values that end exactly at the end of an exactly sized source allocation take the exact
+    /// copy: a chunk past them would read beyond the allocation. Lengths 1, 15, 16 and 17 cover a
+    /// value shorter than, equal to and just past one chunk.
+    #[rstest]
+    #[case(1)]
+    #[case(15)]
+    #[case(16)]
+    #[case(17)]
+    fn append_valid_padded_slices_stops_at_the_source_end(#[case] len: usize) {
+        // Two values: one with a full chunk of source after it, then one ending at the end.
+        let total = 2 * len;
+        let mut source = Vec::with_capacity(total);
+        source.extend((0..total).map(|byte| u8::try_from(byte).unwrap_or(0)));
+        assert_eq!(source.capacity(), source.len());
+        let mut builder = VarBinBuilder::<i32>::new_in(
+            DType::Utf8(Nullable),
+            vortex_buffer::BufferAllocatorRef::static_ref(),
+        );
+        let mut next = 0;
+        builder
+            .append_valid_padded_slices(total, &Mask::new_true(2), |_| {
+                next += 1;
+                (len, &source[(next - 1) * len..])
+            })
+            .unwrap();
+
+        assert_eq!(builder.data.as_slice(), source.as_slice());
+        assert_eq!(
+            builder.offsets.as_slice(),
+            &[
+                0,
+                i32::try_from(len).unwrap_or(0),
+                i32::try_from(total).unwrap_or(0)
+            ]
+        );
     }
 
     /// Lengths that pass the declared byte count are rejected and leave the builder as it was.
