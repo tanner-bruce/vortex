@@ -583,7 +583,7 @@ fn collect_valid_vbv(
                 usize::try_from(vbv.nbytes()).vortex_expect("must fit into buffer")
                     + mask.true_count() * size_of::<ViewLen>(),
             );
-            let mut value_byte_indices = Vec::new();
+            let mut value_byte_indices = Vec::with_capacity(mask.true_count());
             let views = vbv.views();
             let buffers = vbv
                 .data_buffers()
@@ -1027,50 +1027,46 @@ impl ZstdData {
     ) -> VortexResult<Frames> {
         let n_frames = frame_byte_starts.len();
 
-        // Would-be sample sizes if we end up applying zstd dictionary
-        let mut sample_sizes = Vec::with_capacity(n_frames);
-        for i in 0..n_frames {
-            let frame_byte_end = frame_byte_starts
-                .get(i + 1)
+        let frame_ranges = frame_byte_starts.iter().copied().zip(
+            frame_byte_starts
+                .iter()
                 .copied()
-                .unwrap_or(value_bytes.len());
-            sample_sizes.push(frame_byte_end - frame_byte_starts[i]);
-        }
-        debug_assert_eq!(sample_sizes.iter().sum::<usize>(), value_bytes.len());
+                .skip(1)
+                .chain(std::iter::once(value_bytes.len())),
+        );
+        let frame_sizes = frame_ranges.clone().map(|(start, end)| end - start);
+        debug_assert_eq!(frame_sizes.clone().sum::<usize>(), value_bytes.len());
 
-        let (dictionary, mut compressor) = if !use_dictionary
-            || sample_sizes.len() < MIN_SAMPLES_FOR_DICTIONARY
+        let (dictionary, mut compressor) = if use_dictionary
+            && n_frames >= MIN_SAMPLES_FOR_DICTIONARY
         {
-            // no dictionary
-            (None, zstd::bulk::Compressor::new(level)?)
-        } else {
-            // with dictionary
+            let sample_sizes = frame_sizes.clone().collect::<Vec<_>>();
             let max_dict_size = choose_max_dict_size(value_bytes.len());
             let dict = zstd::dict::from_continuous(value_bytes, &sample_sizes, max_dict_size)
                 .map_err(|err| VortexError::from(err).with_context("while training dictionary"))?;
 
             let compressor = zstd::bulk::Compressor::with_dictionary(level, &dict)?;
             (Some(ByteBuffer::from(dict)), compressor)
+        } else {
+            (None, zstd::bulk::Compressor::new(level)?)
         };
 
-        let mut frame_metas = vec![];
-        let mut frames = vec![];
-        for i in 0..n_frames {
-            let frame_byte_end = frame_byte_starts
-                .get(i + 1)
-                .copied()
-                .unwrap_or(value_bytes.len());
-
-            let uncompressed = &value_bytes.slice(frame_byte_starts[i]..frame_byte_end);
-            let mut compressed = compressor
-                .compress(uncompressed)
+        let mut compressed = frame_sizes.max().map_or_else(Vec::new, |size| {
+            Vec::with_capacity(zstd::compress_bound(size))
+        });
+        let mut frame_metas = Vec::with_capacity(n_frames);
+        let mut frames = Vec::with_capacity(n_frames);
+        for (i, (start, end)) in frame_ranges.enumerate() {
+            let uncompressed = &value_bytes[start..end];
+            compressed.clear();
+            compressor
+                .compress_to_buffer(uncompressed, &mut compressed)
                 .map_err(|err| VortexError::from(err).with_context("while compressing"))?;
-            compressed.shrink_to_fit();
             frame_metas.push(ZstdFrameMetadata {
                 uncompressed_size: uncompressed.len() as u64,
                 n_values: values_per_frame.min(n_values - i * values_per_frame) as u64,
             });
-            frames.push(ByteBuffer::from(compressed));
+            frames.push(ByteBuffer::from(compressed.as_slice().to_vec()));
         }
 
         Ok(Frames {

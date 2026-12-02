@@ -218,6 +218,85 @@ fn test_zstd_var_bin_view() {
     assert_nth_scalar!(sliced, 2, "Lorem ipsum dolor sit amet", &mut ctx);
 }
 
+#[rstest]
+#[case::one_frame(3, 8192, false)]
+#[case::multiple_frames(3, 256, false)]
+#[case::fast_frames(-3, 256, false)]
+#[case::dictionary(0, 256, true)]
+fn test_var_bin_view_preserves_encoded_frames(
+    #[case] level: i32,
+    #[case] values_per_frame: usize,
+    #[case] use_dictionary: bool,
+) -> VortexResult<()> {
+    let values: Vec<Option<String>> = (0..4096)
+        .map(|row| match row % 7 {
+            0 => None,
+            1 => Some(String::new()),
+            2 => Some(format!("v{row}")),
+            _ => Some(format!(
+                "attribute {} has value {row} café{}",
+                row % 31,
+                "x".repeat(row % 113),
+            )),
+        })
+        .collect();
+    let array = VarBinViewArray::from_iter(
+        values
+            .iter()
+            .map(|value| value.as_deref().map(str::as_bytes)),
+        DType::Utf8(Nullability::Nullable),
+    );
+    let mut ctx = SESSION.create_execution_ctx();
+    let compressed = if use_dictionary {
+        Zstd::from_var_bin_view(&array, level, values_per_frame, &mut ctx)?
+    } else {
+        Zstd::from_var_bin_view_without_dict(&array, level, values_per_frame, &mut ctx)?
+    };
+
+    let valid: Vec<_> = values.iter().filter_map(Option::as_deref).collect();
+    let uncompressed: Vec<Vec<u8>> = valid
+        .chunks(values_per_frame)
+        .map(|values| {
+            let mut bytes = Vec::new();
+            for value in values {
+                bytes.extend_from_slice(&u32::try_from(value.len())?.to_le_bytes());
+                bytes.extend_from_slice(value.as_bytes());
+            }
+            Ok(bytes)
+        })
+        .collect::<VortexResult<_>>()?;
+    let dictionary = if use_dictionary {
+        let sizes: Vec<_> = uncompressed.iter().map(Vec::len).collect();
+        let bytes = uncompressed.concat();
+        zstd::dict::from_continuous(&bytes, &sizes, (bytes.len() / 100).clamp(256, 100 * 1024))?
+    } else {
+        Vec::new()
+    };
+    assert_eq!(
+        compressed.dictionary.as_deref(),
+        use_dictionary.then_some(dictionary.as_slice())
+    );
+    assert_eq!(compressed.frames.len(), uncompressed.len());
+    let expected_metadata = ZstdMetadata {
+        dictionary_size: u32::try_from(dictionary.len())?,
+        frames: uncompressed
+            .iter()
+            .zip(valid.chunks(values_per_frame))
+            .map(|(bytes, values)| ZstdFrameMetadata {
+                uncompressed_size: bytes.len() as u64,
+                n_values: values.len() as u64,
+            })
+            .collect(),
+    };
+    assert_eq!(compressed.metadata, expected_metadata);
+    let mut legacy = zstd::bulk::Compressor::with_dictionary(level, &dictionary)?;
+    for (frame, bytes) in compressed.frames.iter().zip(&uncompressed) {
+        assert_eq!(frame.as_slice(), legacy.compress(bytes)?);
+    }
+    assert_arrays_eq!(compressed, array, &mut ctx);
+    Ok(())
+}
+
 #[test]
 fn test_zstd_append_to_primitive_builder() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
