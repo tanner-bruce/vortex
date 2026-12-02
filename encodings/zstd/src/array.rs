@@ -6,6 +6,7 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::io;
 use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::sync::Arc;
@@ -1051,9 +1052,15 @@ impl ZstdData {
             (None, zstd::bulk::Compressor::new(level)?)
         };
 
-        let mut compressed = frame_sizes.max().map_or_else(Vec::new, |size| {
-            Vec::with_capacity(zstd::compress_bound(size))
-        });
+        let mut compressed = Vec::new();
+        if let Some(size) = frame_sizes.max() {
+            compressed
+                .try_reserve_exact(zstd::compress_bound(size))
+                .map_err(|err| {
+                    VortexError::from(io::Error::new(io::ErrorKind::OutOfMemory, err))
+                        .with_context("while reserving zstd compression scratch")
+                })?;
+        }
         let mut frame_metas = Vec::with_capacity(n_frames);
         let mut frames = Vec::with_capacity(n_frames);
         for (i, (start, end)) in frame_ranges.enumerate() {

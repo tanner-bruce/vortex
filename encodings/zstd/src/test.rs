@@ -301,6 +301,29 @@ fn test_var_bin_view_preserves_encoded_frames(
     Ok(())
 }
 
+#[rstest]
+#[case::empty(0)]
+#[case::all_null(5)]
+fn test_var_bin_view_without_valid_rows_preserves_encoding(
+    #[case] rows: usize,
+) -> VortexResult<()> {
+    let array = VarBinViewArray::from_iter(
+        std::iter::repeat_n(None::<&[u8]>, rows),
+        DType::Utf8(Nullability::Nullable),
+    );
+    let mut ctx = SESSION.create_execution_ctx();
+    for compressed in [
+        Zstd::from_var_bin_view(&array, 3, 8192, &mut ctx)?,
+        Zstd::from_var_bin_view_without_dict(&array, 3, 8192, &mut ctx)?,
+    ] {
+        assert!(compressed.dictionary.is_none());
+        assert!(compressed.frames.is_empty());
+        assert!(compressed.metadata.encode_to_vec().is_empty());
+        assert_arrays_eq!(compressed, array.clone(), &mut ctx);
+    }
+    Ok(())
+}
+
 #[test]
 fn test_zstd_append_to_primitive_builder() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
