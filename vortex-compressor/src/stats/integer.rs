@@ -41,10 +41,10 @@ enum DistinctValues<T> {
 pub struct DistinctInfo<T> {
     /// The unique values and their occurrences.
     distinct_values: DistinctValues<T>,
-    /// The most frequent value, or one of the tied candidates for dense counts.
+    /// The most frequent value when no lookup is needed.
     most_frequent_value: T,
-    /// Dense counts defer tie-breaking until the value is requested.
-    top_is_tied: bool,
+    /// Whether the caller must look up the last key with the peak count.
+    top_value_pending: bool,
     /// The number of times the most frequent value occurs.
     top_frequency: u32,
 }
@@ -69,16 +69,17 @@ where
         }
     }
 
-    /// Resolve a dense tie using the original map order and last-maximum rule.
+    /// Resolve the peak key in the original map order, taking the last matching key.
     fn most_frequent_value(&self) -> T {
-        if !self.top_is_tied {
+        if !self.top_value_pending {
             return self.most_frequent_value;
         }
         let (&NativeValue(value), _) = self
             .distinct_values()
             .iter()
-            .max_by_key(|&(_, &count)| count)
-            .vortex_expect("a tied maximum implies non-empty counts");
+            .filter(|&(_, &count)| count == self.top_frequency)
+            .last()
+            .vortex_expect("the recorded peak must have a matching key");
         value
     }
 }
@@ -413,7 +414,7 @@ where
                 distinct: Some(DistinctInfo {
                     distinct_values: DistinctValues::Hashed(DistinctMap::default()),
                     most_frequent_value: T::zero(),
-                    top_is_tied: false,
+                    top_value_pending: false,
                     top_frequency: 0,
                 }),
             }
@@ -539,8 +540,13 @@ enum DistinctCounter<T> {
         /// The number of occurrences of `min + index`.
         counts: Vec<u32>,
     },
-    /// Counts keyed by value.
-    Hashed(HashMap<NativeValue<T>, u32, FxBuildHasher>),
+    /// Counts keyed by value, with the peak frequency updated during inserts.
+    Hashed {
+        /// Counts in the original map's insertion and growth order.
+        values: DistinctMap<T>,
+        /// The largest count observed so far.
+        peak: u32,
+    },
 }
 
 impl<T: IntegerPType> DistinctCounter<T>
@@ -564,7 +570,10 @@ where
                 counts: vec![0; range_len],
             }
         } else {
-            Self::Hashed(HashMap::with_capacity_and_hasher(len / 2, FxBuildHasher))
+            Self::Hashed {
+                values: DistinctMap::with_capacity_and_hasher(len / 2, FxBuildHasher),
+                peak: 0,
+            }
         }
     }
 
@@ -577,8 +586,10 @@ where
             Self::Dense {
                 min_index, counts, ..
             } => counts[value.as_().wrapping_sub(*min_index)] += count,
-            Self::Hashed(distinct_values) => {
-                *distinct_values.entry(NativeValue(value)).or_insert(0) += count
+            Self::Hashed { values, peak } => {
+                let total = values.entry(NativeValue(value)).or_insert(0);
+                *total += count;
+                *peak = (*peak).max(*total);
             }
         }
     }
@@ -611,23 +622,16 @@ where
                 Some(DistinctInfo {
                     most_frequent_value: top_value,
                     top_frequency: top_count,
-                    top_is_tied,
+                    top_value_pending: top_is_tied,
                     distinct_values: DistinctValues::Dense(pairs),
                 })
             }
-            Self::Hashed(distinct_values) => {
-                let (&top_value, &top_count) = distinct_values
-                    .iter()
-                    .max_by_key(|&(_, &count)| count)
-                    .vortex_expect("we know this is non-empty");
-
-                Some(DistinctInfo {
-                    most_frequent_value: top_value.0,
-                    top_is_tied: false,
-                    top_frequency: top_count,
-                    distinct_values: DistinctValues::Hashed(distinct_values),
-                })
-            }
+            Self::Hashed { values, peak } => Some(DistinctInfo {
+                most_frequent_value: T::zero(),
+                top_value_pending: true,
+                top_frequency: peak,
+                distinct_values: DistinctValues::Hashed(values),
+            }),
         }
     }
 }

@@ -257,7 +257,7 @@ where
     let actual_dict = integer_dictionary_encode(array.as_view(), &actual)?.into_array();
     project(&mut actual.erased).distinct = Some(DistinctInfo {
         distinct_values: DistinctValues::Hashed(expected.distinct_values),
-        top_is_tied: false,
+        top_value_pending: false,
         most_frequent_value: expected.most_frequent_value,
         top_frequency: expected.top_frequency,
     });
@@ -348,6 +348,22 @@ legacy_case!(matches_legacy_i8, I8);
 legacy_case!(matches_legacy_i16, I16);
 legacy_case!(matches_legacy_i32, I32);
 legacy_case!(matches_legacy_i64, I64);
+
+#[test]
+fn matches_legacy_hashed_ties_with_and_without_growth() -> VortexResult<()> {
+    const ROWS: u32 = 4096;
+    let valid = vec![true; ROWS as usize];
+    for distinct in [32, ROWS] {
+        let values = (0..ROWS).map(|row| row % distinct * 1_000_003).collect();
+        compare(values, &valid, Validity::NonNullable, |stats| {
+            let ErasedStats::U32(typed) = stats else {
+                unreachable!()
+            };
+            typed
+        })?;
+    }
+    Ok(())
+}
 
 #[test]
 fn matches_legacy_for_the_full_u16_tie() -> VortexResult<()> {
