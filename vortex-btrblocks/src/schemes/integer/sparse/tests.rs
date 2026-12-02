@@ -33,9 +33,11 @@ use crate::CompressorContext;
 use crate::GenerateStatsOptions;
 use crate::Scheme;
 
-/// Admits a tie so the test can inspect the fill chosen by the real Sparse encoder.
+/// Selects Sparse for fixtures that exercise specific fill decisions.
 #[derive(Debug)]
-struct SparseOnTie;
+struct SparseOnTie {
+    null_boundary: Option<(&'static str, bool)>,
+}
 
 impl Scheme for SparseOnTie {
     fn scheme_name(&self) -> &'static str {
@@ -78,7 +80,22 @@ impl Scheme for SparseOnTie {
         ctx: CompressorContext,
         exec: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        SparseScheme.compress(compressor, data, ctx, exec)
+        let is_root = ctx.cascade_history().is_empty();
+        let compressed = SparseScheme.compress(compressor, data, ctx, exec)?;
+        if let Some((name, null_fill)) = self.null_boundary
+            && is_root
+        {
+            let array = data.array();
+            let fill = if null_fill {
+                Scalar::null(array.dtype().clone())
+            } else {
+                Scalar::primitive(0u32, Nullability::Nullable)
+            };
+            // At and below the threshold, the outer cascade can reject the larger encoding.
+            // Inspect the encoder's output before the cascade decides which array to keep.
+            report_sparse_output(name, array, &compressed, &fill, exec)?;
+        }
+        Ok(compressed)
     }
 }
 
@@ -93,15 +110,25 @@ fn report_sparse(
     let mut ctx = session.create_execution_ctx();
     let compressor = CascadingCompressor::new(vec![scheme]);
     let compressed = compressor.compress(&array, &mut ctx)?;
+    report_sparse_output(name, &array, &compressed, &fill, &mut ctx)
+}
+
+fn report_sparse_output(
+    name: &str,
+    array: &ArrayRef,
+    compressed: &ArrayRef,
+    fill: &Scalar,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<()> {
     let sparse = compressed
         .as_opt::<Sparse>()
-        .vortex_expect("Sparse should win");
-    assert_eq!(sparse.fill_scalar(), &fill);
-    assert_arrays_eq!(&array, &compressed, &mut ctx);
+        .vortex_expect("fixture must exercise the Sparse encoder");
+    assert_eq!(sparse.fill_scalar(), fill);
+    assert_arrays_eq!(array, compressed, ctx);
 
     let buffers = compressed.serialize(
         &ArrayContext::empty(),
-        &session,
+        ctx.session(),
         &SerializeOptions::default(),
     )?;
     let mut bytes = String::new();
@@ -140,13 +167,12 @@ fn sparse_scheme_preserves_baseline_bytes() -> VortexResult<()> {
 }
 
 #[rstest]
-#[case::above(901, true, "u32-wide-above-null-threshold")]
-#[case::at(900, false, "u32-wide-at-null-threshold")]
-#[case::below(899, false, "u32-wide-below-null-threshold")]
+#[case::above(901, &SparseOnTie { null_boundary: Some(("u32-wide-above-null-threshold", true)) })]
+#[case::at(900, &SparseOnTie { null_boundary: Some(("u32-wide-at-null-threshold", false)) })]
+#[case::below(899, &SparseOnTie { null_boundary: Some(("u32-wide-below-null-threshold", false)) })]
 fn sparse_scheme_preserves_baseline_bytes_around_null_threshold(
     #[case] nulls: u32,
-    #[case] null_fill: bool,
-    #[case] name: &str,
+    #[case] scheme: &'static SparseOnTie,
 ) -> VortexResult<()> {
     // The five outliers force hashed stats while zero dominates the valid values.
     let array = PrimitiveArray::from_option_iter((0..1000).map(|index| match index {
@@ -155,12 +181,11 @@ fn sparse_scheme_preserves_baseline_bytes_around_null_threshold(
         _ => Some(0),
     }))
     .into_array();
-    let fill = if null_fill {
-        Scalar::null(array.dtype().clone())
-    } else {
-        Scalar::primitive(0u32, Nullability::Nullable)
-    };
-    report_sparse(name, array, fill, &SparseScheme)
+    let session = VortexSession::empty();
+    vortex_sparse::initialize(&session);
+    let mut ctx = session.create_execution_ctx();
+    CascadingCompressor::new(vec![scheme]).compress(&array, &mut ctx)?;
+    Ok(())
 }
 
 #[rstest]
@@ -177,6 +202,8 @@ fn sparse_scheme_preserves_baseline_bytes_for_ties(
         name,
         tie.into_array(),
         Scalar::primitive(expected_fill, Nullability::NonNullable),
-        &SparseOnTie,
+        &SparseOnTie {
+            null_boundary: None,
+        },
     )
 }
