@@ -278,6 +278,10 @@ pub trait DynLayout: 'static + Send + Sync + Debug {
     fn dyn_rebuild_uncached(&self) -> Option<VortexResult<LayoutRef>> {
         None
     }
+    /// [`Self::dyn_rebuild_uncached`] under `session` and its layout registry.
+    fn dyn_rebuild_uncached_in(&self, _session: &VortexSession) -> Option<VortexResult<LayoutRef>> {
+        None
+    }
 
     /// Number of populated child-cache entries, where supported.
     fn dyn_cached_children(&self) -> usize {
@@ -315,6 +319,12 @@ pub trait DynLayout: 'static + Send + Sync + Debug {
     /// Returns `true` if this layout is indivisible: its readers never register natural split
     /// boundaries strictly inside their row range (see [`crate::VTable::is_indivisible`]).
     fn dyn_is_indivisible(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` if this layout's readers return their input mask from pruning evaluation
+    /// unchanged (see [`crate::VTable::is_pruning_passthrough`]).
+    fn dyn_is_pruning_passthrough(&self) -> bool {
         false
     }
 }
@@ -365,6 +375,10 @@ impl<V: VTable> DynLayout for Layout<V> {
 
     fn dyn_rebuild_uncached(&self) -> Option<VortexResult<LayoutRef>> {
         self.inner.children.rebuild_owner(self.dtype())
+    }
+
+    fn dyn_rebuild_uncached_in(&self, session: &VortexSession) -> Option<VortexResult<LayoutRef>> {
+        self.inner.children.rebuild_owner_in(self.dtype(), session)
     }
 
     fn dyn_cached_children(&self) -> usize {
@@ -434,6 +448,10 @@ impl<V: VTable> DynLayout for Layout<V> {
 
     fn dyn_is_indivisible(&self) -> bool {
         self.vtable().is_indivisible()
+    }
+
+    fn dyn_is_pruning_passthrough(&self) -> bool {
+        self.vtable().is_pruning_passthrough()
     }
 }
 
@@ -527,6 +545,12 @@ impl dyn DynLayout + '_ {
     /// Returns `None` for layouts whose children are not flatbuffer-backed.
     pub fn rebuild_uncached(&self) -> Option<VortexResult<LayoutRef>> {
         self.dyn_rebuild_uncached()
+    }
+
+    /// [`Self::rebuild_uncached`] under `session`: the rebuilt node and every child it builds
+    /// use `session` and its layout registry, not the session this node was parsed with.
+    pub fn rebuild_uncached_in(&self, session: &VortexSession) -> Option<VortexResult<LayoutRef>> {
+        self.dyn_rebuild_uncached_in(session)
     }
 
     /// Number of populated immediate child cache entries.

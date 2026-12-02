@@ -137,4 +137,14 @@ pub trait VTable: 'static + Clone + Send + Sync + Debug {
     fn is_indivisible(&self) -> bool {
         false
     }
+
+    /// Returns `true` if this layout's readers return the mask they are given from
+    /// [`crate::LayoutReader::pruning_evaluation`], for every row range and expression: they hold
+    /// no statistics to prune with.
+    ///
+    /// Pass-through layouts — like flat — let parent layouts skip materializing the child's
+    /// reader during pruning evaluation.
+    fn is_pruning_passthrough(&self) -> bool {
+        false
+    }
 }

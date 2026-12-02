@@ -20,6 +20,7 @@ use crate::layout_from_flatbuffer_with_options;
 use crate::layouts::chunked::ChunkedLayout;
 use crate::layouts::struct_::Struct;
 use crate::segments::SegmentSource;
+use crate::session::LayoutSession;
 use crate::session::LayoutSessionExt;
 
 struct Raw {
@@ -364,6 +365,72 @@ fn rebuild_uncached_matches_parsed_root_and_leaves_original_cache_intact() -> Vo
     let mut actual = Facts::default();
     reference(&rebuilt, VisitedPosition::Root, &mut actual)?;
     assert_eq!(actual.0, expected.0);
+    Ok(())
+}
+
+#[test]
+fn rebuild_uncached_in_builds_children_with_the_given_session() -> VortexResult<()> {
+    let session = crate::test::new_session();
+    let dtype = DType::Struct(
+        StructFields::new(
+            ["value"].into(),
+            vec![DType::Bool(Nullability::NonNullable)],
+        ),
+        Nullability::NonNullable,
+    );
+    let raw = Raw {
+        encoding: 2,
+        rows: 6,
+        metadata: vec![],
+        ids: vec![],
+        children: vec![Raw::chunked(vec![Raw::flat(), Raw::flat()], 6)],
+    };
+    let mut builder = FlatBufferBuilder::new();
+    let root = raw.write(&mut builder);
+    builder.finish(root, None);
+    let original = layout_from_flatbuffer_with_options(
+        FlatBuffer::copy_from(builder.finished_data()),
+        &dtype,
+        &ReadContext::new([Flat.id(), Chunked.id(), Struct.id()]),
+        &ReadContext::new([]),
+        &session,
+        false,
+    )?;
+    let mut expected = Facts::default();
+    reference(&original, VisitedPosition::Root, &mut expected)?;
+
+    let same = original
+        .rebuild_uncached_in(&crate::test::new_session())
+        .expect("viewed root")?;
+    assert_eq!(same.cached_children(), 0);
+    let mut actual = Facts::default();
+    reference(&same, VisitedPosition::Root, &mut actual)?;
+    assert_eq!(actual.0, expected.0);
+
+    // A session whose registry lacks Chunked rebuilds the Struct root but not its child, so
+    // children come from the given session's registry, not the one the root was parsed with.
+    let layouts = LayoutSession::empty();
+    layouts.register(&Struct as &dyn crate::LayoutPlugin);
+    layouts.register(&Flat as &dyn crate::LayoutPlugin);
+    let without_chunked = VortexSession::empty()
+        .with_some(layouts)
+        .with::<vortex_io::session::RuntimeSession>();
+    let limited = original
+        .rebuild_uncached_in(&without_chunked)
+        .expect("viewed root")?;
+    let error = reference(&limited, VisitedPosition::Root, &mut Facts::default())
+        .expect_err("Chunked is not registered in the given session");
+    assert!(
+        error.to_string().contains("Unknown layout encoding"),
+        "{error}"
+    );
+    let mut reparsed = Facts::default();
+    reference(
+        &original.rebuild_uncached().expect("viewed root")?,
+        VisitedPosition::Root,
+        &mut reparsed,
+    )?;
+    assert_eq!(reparsed.0, expected.0);
     Ok(())
 }
 

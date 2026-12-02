@@ -25,6 +25,7 @@ use crate::flatbuffers::layout as fbl;
 use crate::layouts::foreign::new_foreign_layout;
 use crate::segments::SegmentId;
 use crate::session::LayoutRegistry;
+use crate::session::LayoutSessionExt;
 
 /// Abstract way of accessing the children of a layout.
 ///
@@ -63,6 +64,16 @@ pub trait LayoutChildren: 'static + Send + Sync {
         None
     }
 
+    /// [`Self::rebuild_owner`] under `session`: the rebuilt node and every child it later builds
+    /// use `session` and its layout registry instead of the ones these children were parsed with.
+    fn rebuild_owner_in(
+        &self,
+        _dtype: &DType,
+        _session: &VortexSession,
+    ) -> Option<VortexResult<LayoutRef>> {
+        None
+    }
+
     /// Number of retained child cache entries, when this adapter has a cache.
     fn cached_children(&self) -> usize {
         0
@@ -79,6 +90,16 @@ pub trait LayoutChildren: 'static + Send + Sync {
     /// Implementations must conservatively return `false` when answering would require
     /// materializing the child.
     fn child_is_indivisible(&self, _idx: usize) -> bool {
+        false
+    }
+
+    /// Returns `true` if the child at `idx` is known — without materializing it — to return its
+    /// input mask from pruning evaluation unchanged (see
+    /// [`VTable::is_pruning_passthrough`](crate::VTable::is_pruning_passthrough)).
+    ///
+    /// Implementations must conservatively return `false` when answering would require
+    /// materializing the child.
+    fn child_is_pruning_passthrough(&self, _idx: usize) -> bool {
         false
     }
 }
@@ -112,6 +133,13 @@ impl LayoutChildren for Arc<dyn LayoutChildren> {
     fn rebuild_owner(&self, dtype: &DType) -> Option<VortexResult<LayoutRef>> {
         self.as_ref().rebuild_owner(dtype)
     }
+    fn rebuild_owner_in(
+        &self,
+        dtype: &DType,
+        session: &VortexSession,
+    ) -> Option<VortexResult<LayoutRef>> {
+        self.as_ref().rebuild_owner_in(dtype, session)
+    }
     fn cached_children(&self) -> usize {
         self.as_ref().cached_children()
     }
@@ -126,6 +154,10 @@ impl LayoutChildren for Arc<dyn LayoutChildren> {
 
     fn child_is_indivisible(&self, idx: usize) -> bool {
         self.as_ref().child_is_indivisible(idx)
+    }
+
+    fn child_is_pruning_passthrough(&self, idx: usize) -> bool {
+        self.as_ref().child_is_pruning_passthrough(idx)
     }
 }
 
@@ -172,6 +204,10 @@ impl LayoutChildren for OwnedLayoutChildren {
     fn child_is_indivisible(&self, idx: usize) -> bool {
         self.0[idx].dyn_is_indivisible()
     }
+
+    fn child_is_pruning_passthrough(&self, idx: usize) -> bool {
+        self.0[idx].dyn_is_pruning_passthrough()
+    }
 }
 
 #[derive(Clone)]
@@ -184,9 +220,18 @@ pub(crate) struct ViewedLayoutChildren {
     allow_unknown: bool,
     session: VortexSession,
     cache: Arc<[OnceCell<LayoutRef>]>,
-    /// Per-child answers to [`LayoutChildren::child_is_indivisible`], precomputed at
-    /// construction from the flatbuffer encoding tags alone.
-    indivisible: Arc<[bool]>,
+    /// Per-child [`ChildTraits`] bits, the answers to [`LayoutChildren::child_is_indivisible`]
+    /// and [`LayoutChildren::child_is_pruning_passthrough`], precomputed at construction from
+    /// the flatbuffer encoding tags alone.
+    traits: Arc<[u8]>,
+}
+
+/// Bits of [`ViewedLayoutChildren::traits`].
+struct ChildTraits;
+
+impl ChildTraits {
+    const INDIVISIBLE: u8 = 1;
+    const PRUNING_PASSTHROUGH: u8 = 1 << 1;
 }
 
 impl ViewedLayoutChildren {
@@ -211,17 +256,37 @@ impl ViewedLayoutChildren {
         let cache = vec![OnceCell::new(); fb_children.len()]
             .into_boxed_slice()
             .into();
-        // Unknown encodings are conservatively not indivisible so callers fall back to
-        // materializing the child.
-        let indivisible = fb_children
+        // Unknown encodings conservatively have no traits so callers fall back to
+        // materializing the child. Siblings usually share one encoding tag (a chunked column's
+        // chunks are all Flat), so the bits of the last tag seen are reused: one registry lookup
+        // per run of equal tags instead of one per child.
+        let mut last: Option<(u16, u8)> = None;
+        let traits = fb_children
             .iter()
             .map(|child| {
-                layout_read_ctx
-                    .resolve(child.encoding())
+                let tag = child.encoding();
+                if let Some((seen, bits)) = last
+                    && seen == tag
+                {
+                    return bits;
+                }
+                let bits = layout_read_ctx
+                    .resolve(tag)
                     .and_then(|encoding_id| layouts.get(&encoding_id))
-                    .is_some_and(|encoding| encoding.is_indivisible())
+                    .map_or(0, |encoding| {
+                        let mut bits = 0;
+                        if encoding.is_indivisible() {
+                            bits |= ChildTraits::INDIVISIBLE;
+                        }
+                        if encoding.is_pruning_passthrough() {
+                            bits |= ChildTraits::PRUNING_PASSTHROUGH;
+                        }
+                        bits
+                    });
+                last = Some((tag, bits));
+                bits
             })
-            .collect::<Arc<[bool]>>();
+            .collect::<Arc<[u8]>>();
         Self {
             flatbuffer,
             flatbuffer_loc,
@@ -231,7 +296,7 @@ impl ViewedLayoutChildren {
             allow_unknown,
             session,
             cache,
-            indivisible,
+            traits,
         }
     }
 
@@ -354,6 +419,19 @@ impl LayoutChildren for ViewedLayoutChildren {
         Some(self.build_layout(self.flatbuffer(), dtype))
     }
 
+    fn rebuild_owner_in(
+        &self,
+        dtype: &DType,
+        session: &VortexSession,
+    ) -> Option<VortexResult<LayoutRef>> {
+        let in_session = Self {
+            layouts: session.layouts().registry().clone(),
+            session: session.clone(),
+            ..self.clone()
+        };
+        Some(in_session.build_layout(in_session.flatbuffer(), dtype))
+    }
+
     fn to_arc(&self) -> Arc<dyn LayoutChildren> {
         Arc::new(self.clone())
     }
@@ -430,6 +508,14 @@ impl LayoutChildren for ViewedLayoutChildren {
     }
 
     fn child_is_indivisible(&self, idx: usize) -> bool {
-        self.indivisible.get(idx).copied().unwrap_or(false)
+        self.traits
+            .get(idx)
+            .is_some_and(|bits| bits & ChildTraits::INDIVISIBLE != 0)
+    }
+
+    fn child_is_pruning_passthrough(&self, idx: usize) -> bool {
+        self.traits
+            .get(idx)
+            .is_some_and(|bits| bits & ChildTraits::PRUNING_PASSTHROUGH != 0)
     }
 }

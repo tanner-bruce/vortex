@@ -136,6 +136,12 @@ pub trait LayoutPlugin: 'static + Send + Sync + Debug {
     fn is_indivisible(&self) -> bool {
         false
     }
+
+    /// Returns `true` if this layout's readers return their input mask from pruning evaluation
+    /// unchanged (see [`VTable::is_pruning_passthrough`]).
+    fn is_pruning_passthrough(&self) -> bool {
+        false
+    }
 }
 
 impl<V: VTable> LayoutPlugin for V {
@@ -172,6 +178,10 @@ impl<V: VTable> LayoutPlugin for V {
 
     fn is_indivisible(&self) -> bool {
         VTable::is_indivisible(self)
+    }
+
+    fn is_pruning_passthrough(&self) -> bool {
+        VTable::is_pruning_passthrough(self)
     }
 }
 
