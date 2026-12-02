@@ -140,6 +140,30 @@ fn sparse_scheme_preserves_baseline_bytes() -> VortexResult<()> {
 }
 
 #[rstest]
+#[case::above(901, true, "u32-wide-above-null-threshold")]
+#[case::at(900, false, "u32-wide-at-null-threshold")]
+#[case::below(899, false, "u32-wide-below-null-threshold")]
+fn sparse_scheme_preserves_baseline_bytes_around_null_threshold(
+    #[case] nulls: u32,
+    #[case] null_fill: bool,
+    #[case] name: &str,
+) -> VortexResult<()> {
+    // The five outliers force hashed stats while zero dominates the valid values.
+    let array = PrimitiveArray::from_option_iter((0..1000).map(|index| match index {
+        index if index < nulls => None,
+        995.. => Some((index - 994) * 1_000_003),
+        _ => Some(0),
+    }))
+    .into_array();
+    let fill = if null_fill {
+        Scalar::null(array.dtype().clone())
+    } else {
+        Scalar::primitive(0u32, Nullability::Nullable)
+    };
+    report_sparse(name, array, fill, &SparseScheme)
+}
+
+#[rstest]
 #[case::one_and_two(&[1, 2], 1, "u64-forced-tied")]
 #[case::zero_and_one(&[0, 1], 1, "u64-forced-tied-01")]
 #[case::five_through_eight(&[5, 6, 7, 8], 8, "u64-forced-tied-5678")]

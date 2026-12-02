@@ -141,35 +141,27 @@ impl Scheme for SparseScheme {
         let stats = data.integer_stats(exec_ctx);
         let array = data.array();
 
-        let (most_frequent_value, most_frequent_count) = stats
-            .erased()
-            .most_frequent_value_and_count()
-            .vortex_expect(
-                "this must be present since `SparseScheme` declared that we need distinct values",
-            );
-
-        if most_frequent_count as usize == len {
-            // If the most frequent value is the only value, we should compress as constant instead.
-            return Ok(ConstantArray::new(
-                Scalar::primitive_value(
-                    most_frequent_value,
-                    most_frequent_value.ptype(),
-                    array.dtype().nullability(),
-                ),
-                len,
-            )
-            .into_array());
-        }
-
-        let sparse_encoded = Sparse::encode(
-            array,
-            Some(Scalar::primitive_value(
+        // Match Sparse::encode's strict null threshold, where the fill key is unused.
+        let fill = if stats.null_count() as f64 > (0.9 * len as f64) {
+            None
+        } else {
+            let (most_frequent_value, most_frequent_count) = stats
+                .erased()
+                .most_frequent_value_and_count()
+                .vortex_expect(
+                    "this must be present since `SparseScheme` declared that we need distinct values",
+                );
+            let fill = Scalar::primitive_value(
                 most_frequent_value,
                 most_frequent_value.ptype(),
                 array.dtype().nullability(),
-            )),
-            exec_ctx,
-        )?;
+            );
+            if most_frequent_count as usize == len {
+                return Ok(ConstantArray::new(fill, len).into_array());
+            }
+            Some(fill)
+        };
+        let sparse_encoded = Sparse::encode(array, fill, exec_ctx)?;
 
         if let Some(sparse) = sparse_encoded.as_opt::<Sparse>() {
             let sparse_values_primitive = sparse
