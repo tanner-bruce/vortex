@@ -4,6 +4,7 @@
 
 use std::sync::LazyLock;
 
+use prost::Message as _;
 use rstest::rstest;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
@@ -288,7 +289,10 @@ fn test_var_bin_view_preserves_encoded_frames(
             })
             .collect(),
     };
-    assert_eq!(compressed.metadata, expected_metadata);
+    assert_eq!(
+        compressed.metadata.encode_to_vec(),
+        expected_metadata.encode_to_vec()
+    );
     let mut legacy = zstd::bulk::Compressor::with_dictionary(level, &dictionary)?;
     for (frame, bytes) in compressed.frames.iter().zip(&uncompressed) {
         assert_eq!(frame.as_slice(), legacy.compress(bytes)?);
