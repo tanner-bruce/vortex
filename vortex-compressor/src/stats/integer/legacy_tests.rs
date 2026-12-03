@@ -244,35 +244,7 @@ where
     assert_eq!(typed.min, min);
     assert_eq!(typed.max, max);
     let distinct = typed.distinct().unwrap();
-    let actual_top = distinct.most_frequent_value();
-    let actual_counts = distinct.distinct_values();
-    assert_eq!(actual_counts.as_ref(), &expected.distinct_values);
-    assert_eq!(
-        actual_counts.get(&NativeValue(actual_top)),
-        Some(&expected.top_frequency)
-    );
-
-    match &distinct.distinct_values {
-        DistinctValues::Dense(pairs) => {
-            assert_eq!(actual_top, expected.most_frequent_value);
-            assert!(actual_counts.iter().eq(expected.distinct_values.iter()));
-            let retained_bytes = pairs.capacity() * size_of::<(NativeValue<T>, u32)>();
-            assert!(retained_bytes <= expected.distinct_values.allocation_size());
-        }
-        DistinctValues::Hashed(map) => {
-            let presized = HashMap::<NativeValue<T>, u32, _>::with_capacity_and_hasher(
-                valid_values.len(),
-                FxBuildHasher,
-            );
-            assert!(
-                map.allocation_size()
-                    <= expected
-                        .distinct_values
-                        .allocation_size()
-                        .max(presized.allocation_size())
-            );
-        }
-    }
+    assert_distinct_counts(distinct, &expected, valid_values.len());
 
     let actual_dict = integer_dictionary_encode(array.as_view(), &actual)?;
     let dictionary_values = actual_dict
@@ -299,6 +271,44 @@ where
     );
 
     Ok(())
+}
+
+fn assert_distinct_counts<T: IntegerPType>(
+    distinct: &DistinctInfo<T>,
+    expected: &LegacyDistinctInfo<T>,
+    valid_rows: usize,
+) where
+    NativeValue<T>: Eq + Hash,
+{
+    let actual_top = distinct.most_frequent_value();
+    let actual_counts = distinct.distinct_values();
+    assert_eq!(actual_counts.as_ref(), &expected.distinct_values);
+    assert_eq!(
+        actual_counts.get(&NativeValue(actual_top)),
+        Some(&expected.top_frequency)
+    );
+
+    match &distinct.distinct_values {
+        DistinctValues::Dense(pairs) => {
+            assert_eq!(actual_top, expected.most_frequent_value);
+            assert!(actual_counts.iter().eq(expected.distinct_values.iter()));
+            let retained_bytes = pairs.capacity() * size_of::<(NativeValue<T>, u32)>();
+            assert!(retained_bytes <= expected.distinct_values.allocation_size());
+        }
+        DistinctValues::Hashed(map) => {
+            let presized = HashMap::<NativeValue<T>, u32, _>::with_capacity_and_hasher(
+                valid_rows,
+                FxBuildHasher,
+            );
+            assert!(
+                map.allocation_size()
+                    <= expected
+                        .distinct_values
+                        .allocation_size()
+                        .max(presized.allocation_size())
+            );
+        }
+    }
 }
 
 fn compare_integer_type<T>(
