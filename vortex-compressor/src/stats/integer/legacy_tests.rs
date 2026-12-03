@@ -14,7 +14,9 @@ use vortex_array::ArrayContext;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::primitive::NativeValue;
+use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::IntegerPType;
 use vortex_array::scalar::PValue;
 use vortex_array::scalar::Scalar;
@@ -194,7 +196,7 @@ where
     let array = PrimitiveArray::new(Buffer::copy_from(&values), validity);
     let mut actual = typed_int_stats::<T>(&array, true, &mut ctx)?;
 
-    let valid_values = values
+    let mut valid_values = values
         .iter()
         .zip(valid)
         .filter_map(|(&value, &valid)| valid.then_some(value))
@@ -216,6 +218,9 @@ where
             let distinct = project(&mut actual.erased).distinct().unwrap();
             assert_eq!(distinct.most_frequent_value(), T::zero());
             assert!(distinct.distinct_values().is_empty());
+            let dict = integer_dictionary_encode(array.as_view(), &actual)?;
+            assert!(dict.values().is_empty());
+            assert_arrays_eq!(dict, array, &mut ctx);
         }
         return Ok(());
     };
@@ -240,21 +245,45 @@ where
     assert_eq!(typed.max, max);
     let distinct = typed.distinct().unwrap();
     let actual_top = distinct.most_frequent_value();
-    assert_eq!(actual_top, expected.most_frequent_value);
-    assert!(
-        distinct
-            .distinct_values()
-            .iter()
-            .eq(expected.distinct_values.iter())
+    let actual_counts = distinct.distinct_values();
+    assert_eq!(actual_counts.as_ref(), &expected.distinct_values);
+    assert_eq!(
+        actual_counts.get(&NativeValue(actual_top)),
+        Some(&expected.top_frequency)
     );
 
-    let retained_bytes = match &distinct.distinct_values {
-        DistinctValues::Dense(pairs) => pairs.capacity() * size_of::<(NativeValue<T>, u32)>(),
-        DistinctValues::Hashed(map) => map.allocation_size(),
-    };
-    assert!(retained_bytes <= expected.distinct_values.allocation_size());
+    match &distinct.distinct_values {
+        DistinctValues::Dense(pairs) => {
+            assert_eq!(actual_top, expected.most_frequent_value);
+            assert!(actual_counts.iter().eq(expected.distinct_values.iter()));
+            let retained_bytes = pairs.capacity() * size_of::<(NativeValue<T>, u32)>();
+            assert!(retained_bytes <= expected.distinct_values.allocation_size());
+        }
+        DistinctValues::Hashed(map) => {
+            let presized = HashMap::<NativeValue<T>, u32, _>::with_capacity_and_hasher(
+                valid_values.len(),
+                FxBuildHasher,
+            );
+            assert!(
+                map.allocation_size()
+                    <= expected
+                        .distinct_values
+                        .allocation_size()
+                        .max(presized.allocation_size())
+            );
+        }
+    }
 
-    let actual_dict = integer_dictionary_encode(array.as_view(), &actual)?.into_array();
+    let actual_dict = integer_dictionary_encode(array.as_view(), &actual)?;
+    let dictionary_values = actual_dict
+        .values()
+        .clone()
+        .execute::<PrimitiveArray>(&mut ctx)?;
+    valid_values.sort_unstable();
+    valid_values.dedup();
+    assert_eq!(dictionary_values.as_slice::<T>(), &valid_values);
+    assert_arrays_eq!(actual_dict, array, &mut ctx);
+    let actual_dict = actual_dict.into_array();
     project(&mut actual.erased).distinct = Some(DistinctInfo {
         distinct_values: DistinctValues::Hashed(expected.distinct_values),
         top_value_pending: false,
@@ -289,6 +318,20 @@ where
     let value = |v| <T as num_traits::NumCast>::from(v).unwrap();
 
     compare(Vec::new(), &[], Validity::NonNullable, project)?;
+    compare(vec![value(max)], &[true], Validity::NonNullable, project)?;
+    let valid = [false, true, true, true, true];
+    compare(
+        vec![
+            value(min + 1),
+            value(max),
+            value(min),
+            value(max),
+            value(min),
+        ],
+        &valid,
+        Validity::from_iter(valid),
+        project,
+    )?;
     for len in [1, 9, 63, 64, 65, 255, 511, 1_281] {
         let cases: [Vec<T>; 4] = [
             (0..len).map(|i| value(min + i % (max - min + 1))).collect(),
@@ -385,7 +428,7 @@ fn matches_legacy_across_the_dense_range_boundary() -> VortexResult<()> {
         let values: Vec<_> = (0..LIMIT - 1).chain([max]).collect();
         assert_eq!(
             matches!(
-                DistinctCounter::new(0u32, max, values.len()),
+                DistinctCounter::new(0u32, max, values.len(), values.len()),
                 DistinctCounter::Dense { .. }
             ),
             dense,
