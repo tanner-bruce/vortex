@@ -85,7 +85,7 @@ where
         }
     }
 
-    /// Resolve the peak key in the original map order, taking the last matching key.
+    /// Resolve a peak key, taking the last match in the counter's map order.
     fn most_frequent_value(&self) -> T {
         if !self.top_value_pending {
             return self.most_frequent_value;
@@ -465,7 +465,7 @@ where
 
     let mut loop_state = LoopState {
         distinct: if count_distinct_values {
-            DistinctCounter::new(min, max, array.len())
+            DistinctCounter::new(min, max, array.len(), value_count)
         } else {
             DistinctCounter::Off
         },
@@ -558,7 +558,7 @@ enum DistinctCounter<T> {
     },
     /// Counts keyed by value, with the peak frequency updated during inserts.
     Hashed {
-        /// Counts in the original map's insertion and growth order.
+        /// Counts keyed by value.
         values: DistinctMap<T>,
         /// The largest count observed so far.
         peak: u32,
@@ -570,7 +570,7 @@ where
     NativeValue<T>: Eq + Hash,
 {
     /// Chooses a dense counter when the valid values span a narrow range, otherwise a hash map.
-    fn new(min: T, max: T, len: usize) -> Self {
+    fn new(min: T, max: T, len: usize, value_count: usize) -> Self {
         let range_len = match (min.to_i128(), max.to_i128()) {
             (Some(min), Some(max)) => usize::try_from(max - min + 1).unwrap_or(usize::MAX),
             _ => usize::MAX,
@@ -587,7 +587,12 @@ where
             }
         } else {
             Self::Hashed {
-                values: DistinctMap::with_capacity_and_hasher(len / 2, FxBuildHasher),
+                // Neither the valid row count nor the observed range can be exceeded by
+                // the number of distinct keys.
+                values: DistinctMap::with_capacity_and_hasher(
+                    value_count.min(range_len),
+                    FxBuildHasher,
+                ),
                 peak: 0,
             }
         }
