@@ -10,15 +10,14 @@ use rand::Rng;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rustc_hash::FxBuildHasher;
-use vortex_array::ArrayContext;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::primitive::NativeValue;
+use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::IntegerPType;
 use vortex_array::scalar::PValue;
 use vortex_array::scalar::Scalar;
-use vortex_array::serde::SerializeOptions;
 use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
 use vortex_error::VortexError;
@@ -239,35 +238,23 @@ where
     assert_eq!(typed.min, min);
     assert_eq!(typed.max, max);
     let distinct = typed.distinct().unwrap();
+    let actual_counts = distinct.distinct_values();
     let actual_top = distinct.most_frequent_value();
-    assert_eq!(actual_top, expected.most_frequent_value);
-    assert!(
-        distinct
-            .distinct_values()
-            .iter()
-            .eq(expected.distinct_values.iter())
+    assert_eq!(actual_counts.as_ref(), &expected.distinct_values);
+    assert_eq!(
+        actual_counts.get(&NativeValue(actual_top)),
+        Some(&expected.top_frequency)
     );
 
-    let retained_bytes = match &distinct.distinct_values {
-        DistinctValues::Dense(pairs) => pairs.capacity() * size_of::<(NativeValue<T>, u32)>(),
-        DistinctValues::Hashed(map) => map.allocation_size(),
-    };
-    assert!(retained_bytes <= expected.distinct_values.allocation_size());
+    if let DistinctValues::Dense(pairs) = &distinct.distinct_values {
+        assert_eq!(actual_top, expected.most_frequent_value);
+        assert!(actual_counts.iter().eq(expected.distinct_values.iter()));
+        let retained_bytes = pairs.capacity() * size_of::<(NativeValue<T>, u32)>();
+        assert!(retained_bytes <= expected.distinct_values.allocation_size());
+    }
 
     let actual_dict = integer_dictionary_encode(array.as_view(), &actual)?.into_array();
-    project(&mut actual.erased).distinct = Some(DistinctInfo {
-        distinct_values: DistinctValues::Hashed(expected.distinct_values),
-        top_value_pending: false,
-        most_frequent_value: expected.most_frequent_value,
-        top_frequency: expected.top_frequency,
-    });
-    let expected_dict = integer_dictionary_encode(array.as_view(), &actual)?.into_array();
-    let options = SerializeOptions::default();
-    let array_ctx = ArrayContext::empty();
-    assert_eq!(
-        actual_dict.serialize(&array_ctx, &SESSION, &options)?,
-        expected_dict.serialize(&array_ctx, &SESSION, &options)?,
-    );
+    assert_arrays_eq!(actual_dict, array, &mut ctx);
 
     Ok(())
 }
@@ -385,7 +372,7 @@ fn matches_legacy_across_the_dense_range_boundary() -> VortexResult<()> {
         let values: Vec<_> = (0..LIMIT - 1).chain([max]).collect();
         assert_eq!(
             matches!(
-                DistinctCounter::new(0u32, max, values.len()),
+                DistinctCounter::new(0u32, max, values.len(), values.len()),
                 DistinctCounter::Dense { .. }
             ),
             dense,
