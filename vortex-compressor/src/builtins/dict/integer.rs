@@ -6,6 +6,8 @@
 //! Vortex encoders must always produce unsigned integer codes; signed codes are only accepted
 //! for external compatibility.
 
+use std::hash::Hash;
+
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
@@ -20,10 +22,16 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::dict::DictArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
+use vortex_array::dtype::IntegerPType;
+use vortex_array::dtype::UnsignedPType;
+use vortex_array::match_each_integer_ptype;
 use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
+use vortex_buffer::BufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_mask::AllOr;
+use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::CascadingCompressor;
 use crate::scheme::CompressionEstimate;
@@ -121,7 +129,7 @@ impl Scheme for IntDictScheme {
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let stats = data.integer_stats(exec_ctx);
-        let dict = dictionary_encode(data.array_as_primitive(), &stats)?;
+        let dict = dictionary_encode_first_occurrence(data.array_as_primitive(), &stats, exec_ctx)?;
 
         // Values = child 0.
         let compressed_values =
@@ -146,6 +154,64 @@ impl Scheme for IntDictScheme {
             )
         }
     }
+}
+
+/// Assign a code on the first valid occurrence of each value.
+fn dictionary_encode_first_occurrence(
+    array: ArrayView<'_, Primitive>,
+    stats: &IntegerStats,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<DictArray> {
+    let distinct_count = stats
+        .distinct_count()
+        .vortex_expect("IntDict requires distinct counts") as usize;
+    match_each_integer_ptype!(array.ptype(), |T| {
+        match distinct_count {
+            len if len <= u8::MAX as usize => encode_first_occurrence::<T, u8>(array, len, ctx),
+            len if len <= u16::MAX as usize => encode_first_occurrence::<T, u16>(array, len, ctx),
+            len => encode_first_occurrence::<T, u32>(array, len, ctx),
+        }
+    })
+}
+
+fn encode_first_occurrence<T: IntegerPType + Hash, Code: UnsignedPType>(
+    array: ArrayView<'_, Primitive>,
+    distinct_count: usize,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<DictArray> {
+    let input = array.as_slice::<T>();
+    let codes_validity = array.validity()?;
+    let values_validity = match codes_validity {
+        Validity::NonNullable => Validity::NonNullable,
+        _ => Validity::AllValid,
+    };
+    let mut values = BufferMut::<T>::with_capacity(distinct_count);
+    let mut lookup = HashMap::<T, Code>::with_capacity(distinct_count);
+    let mut assign_code = |value| {
+        *lookup.entry(value).or_insert_with(|| {
+            let code = Code::from(values.len()).vortex_expect("code fits the selected width");
+            values.push(value);
+            code
+        })
+    };
+    let codes = match codes_validity.execute_mask(input.len(), ctx)?.bit_buffer() {
+        AllOr::All => input.iter().copied().map(&mut assign_code).collect(),
+        AllOr::None => BufferMut::<Code>::zeroed(input.len()),
+        AllOr::Some(valid) => {
+            let mut codes = BufferMut::<Code>::zeroed(input.len());
+            let codes_slice = codes.as_mut_slice();
+            valid.for_each_set_index(|index| {
+                codes_slice[index] = assign_code(input[index]);
+            });
+            codes
+        }
+    };
+
+    let values = PrimitiveArray::new(values, values_validity).into_array();
+    let codes = PrimitiveArray::new(codes, codes_validity).into_array();
+    // SAFETY: each valid code names a value inserted while visiting that row, and every
+    // dictionary value was inserted for a valid row.
+    Ok(unsafe { DictArray::new_unchecked(codes, values).set_all_values_referenced(true) })
 }
 
 /// Encodes a typed integer array into a [`DictArray`] using the pre-computed distinct values.
@@ -279,9 +345,31 @@ mod tests {
     use vortex_session::VortexSession;
 
     use super::dictionary_encode;
+    use super::dictionary_encode_first_occurrence;
     use crate::stats::IntegerStats;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    #[test]
+    fn test_dictionary_first_occurrence_uses_only_valid_rows() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let array = PrimitiveArray::new(
+            buffer![3_000_009i32, 2, -1, 2, 3_000_009, -1],
+            Validity::from_iter([false, true, true, true, true, true]),
+        );
+        let stats = IntegerStats::generate_opts(
+            &array,
+            crate::stats::GenerateStatsOptions {
+                count_distinct_values: true,
+            },
+            &mut ctx,
+        );
+        let dict = dictionary_encode_first_occurrence(array.as_view(), &stats, &mut ctx)?;
+        let values = dict.values().clone().execute::<PrimitiveArray>(&mut ctx)?;
+        assert_eq!(values.as_slice::<i32>(), &[2, -1, 3_000_009]);
+        assert_arrays_eq!(dict, array, &mut ctx);
+        Ok(())
+    }
 
     #[test]
     fn test_dict_encode_integer_stats() -> VortexResult<()> {
