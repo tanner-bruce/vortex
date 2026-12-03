@@ -161,7 +161,7 @@ macro_rules! typed_encode {
         };
         let codes_validity = $source_array.validity()?;
 
-        let values: Buffer<$typ> = distinct.distinct_values().keys().map(|x| x.0).collect();
+        let values = distinct.sorted_dictionary_values();
 
         let max_code = values.len();
         let codes = if max_code <= u8::MAX as usize {
@@ -274,6 +274,7 @@ mod tests {
     use vortex_array::arrays::dict::DictArraySlotsExt;
     use vortex_array::assert_arrays_eq;
     use vortex_array::validity::Validity;
+    use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
@@ -282,6 +283,32 @@ mod tests {
     use crate::stats::IntegerStats;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    #[test]
+    fn test_dictionary_values_sort_signed_keys_and_skip_null_payloads() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        for stride in [1, 1_000_003] {
+            let array = PrimitiveArray::new(
+                Buffer::from_iter([0, 2, -1, 2, -3, -1].map(|v| v * stride)),
+                Validity::from_iter([false, true, true, true, true, true]),
+            );
+            let stats = IntegerStats::generate_opts(
+                &array,
+                crate::stats::GenerateStatsOptions {
+                    count_distinct_values: true,
+                },
+                &mut ctx,
+            );
+            let dict = dictionary_encode(array.as_view(), &stats)?;
+            let values = dict.values().clone().execute::<PrimitiveArray>(&mut ctx)?;
+            assert_eq!(
+                values.as_slice::<i32>(),
+                &[-3 * stride, -stride, 2 * stride]
+            );
+            assert_arrays_eq!(dict, array, &mut ctx);
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_dict_encode_integer_stats() -> VortexResult<()> {
