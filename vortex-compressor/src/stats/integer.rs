@@ -25,6 +25,8 @@ use vortex_mask::AllOr;
 use vortex_utils::aliases::hash_map::HashMap;
 
 use super::GenerateStatsOptions;
+use super::reservation_census;
+use super::reservation_census::Reservation;
 
 /// The map representation used by dictionary encoding and sparse tie-breaking.
 type DistinctMap<T> = HashMap<NativeValue<T>, u32, FxBuildHasher>;
@@ -41,6 +43,7 @@ enum DistinctValues<T> {
 /// Information about the distinct values in an integer array.
 #[derive(Debug, Clone)]
 pub struct DistinctInfo<T> {
+    _reservation: Option<Reservation>,
     /// The unique values and their occurrences.
     distinct_values: DistinctValues<T>,
     /// The most frequent value when no lookup is needed.
@@ -431,6 +434,7 @@ where
                 min: T::max_value(),
                 max: T::min_value(),
                 distinct: Some(DistinctInfo {
+                    _reservation: None,
                     distinct_values: DistinctValues::Hashed(DistinctMap::default()),
                     most_frequent_value: T::zero(),
                     top_value_pending: false,
@@ -563,6 +567,7 @@ enum DistinctCounter<T> {
     Hashed {
         /// Counts keyed by value.
         values: DistinctMap<T>,
+        reservation: Reservation,
         /// The largest count observed so far.
         peak: u32,
     },
@@ -593,10 +598,17 @@ where
             // If reserving that bound fails, use the previous half-row allocation and grow
             // only as the actual cardinality requires.
             let mut values = DistinctMap::with_hasher(FxBuildHasher);
-            if values.try_reserve(value_count.min(range_len)).is_err() {
+            if reservation_census::legacy()
+                || values.try_reserve(value_count.min(range_len)).is_err()
+            {
                 values = DistinctMap::with_capacity_and_hasher(len / 2, FxBuildHasher);
             }
-            Self::Hashed { values, peak: 0 }
+            let reservation = Reservation::new(value_count, values.allocation_size());
+            Self::Hashed {
+                values,
+                reservation,
+                peak: 0,
+            }
         }
     }
 
@@ -609,7 +621,7 @@ where
             Self::Dense {
                 min_index, counts, ..
             } => counts[value.as_().wrapping_sub(*min_index)] += count,
-            Self::Hashed { values, peak } => {
+            Self::Hashed { values, peak, .. } => {
                 let total = values.entry(NativeValue(value)).or_insert(0);
                 *total += count;
                 *peak = (*peak).max(*total);
@@ -643,18 +655,27 @@ where
                     }
                 }
                 Some(DistinctInfo {
+                    _reservation: None,
                     most_frequent_value: top_value,
                     top_frequency: top_count,
                     top_value_pending: top_is_tied,
                     distinct_values: DistinctValues::Dense(pairs),
                 })
             }
-            Self::Hashed { values, peak } => Some(DistinctInfo {
-                most_frequent_value: T::zero(),
-                top_value_pending: true,
-                top_frequency: peak,
-                distinct_values: DistinctValues::Hashed(values),
-            }),
+            Self::Hashed {
+                values,
+                peak,
+                mut reservation,
+            } => {
+                reservation.finish(values.len(), values.allocation_size());
+                Some(DistinctInfo {
+                    _reservation: Some(reservation),
+                    most_frequent_value: T::zero(),
+                    top_value_pending: true,
+                    top_frequency: peak,
+                    distinct_values: DistinctValues::Hashed(values),
+                })
+            }
         }
     }
 }

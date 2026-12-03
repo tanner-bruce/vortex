@@ -257,6 +257,7 @@ where
     assert_arrays_eq!(actual_dict, array, &mut ctx);
     let actual_dict = actual_dict.into_array();
     project(&mut actual.erased).distinct = Some(DistinctInfo {
+        _reservation: None,
         distinct_values: DistinctValues::Hashed(expected.distinct_values),
         top_value_pending: false,
         most_frequent_value: expected.most_frequent_value,

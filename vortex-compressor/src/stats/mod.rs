@@ -8,6 +8,7 @@ mod cache;
 mod float;
 mod integer;
 mod options;
+mod reservation_census;
 mod varbinview;
 
 pub use bool::BoolStats;
@@ -21,4 +22,5 @@ pub use integer::ErasedStats as IntegerErasedStats;
 pub use integer::IntegerStats;
 pub use integer::TypedStats as IntegerTypedStats;
 pub use options::GenerateStatsOptions;
+pub use reservation_census::report_integer_reservation_census;
 pub use varbinview::StringStats;
