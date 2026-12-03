@@ -157,6 +157,10 @@ impl Scheme for IntDictScheme {
 }
 
 /// Assign a code on the first valid occurrence of each value.
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "integer type and dictionary code width expand to static dispatch"
+)]
 fn dictionary_encode_first_occurrence(
     array: ArrayView<'_, Primitive>,
     stats: &IntegerStats,
@@ -174,6 +178,7 @@ fn dictionary_encode_first_occurrence(
     })
 }
 
+/// Build the dictionary and codes together with the selected code type.
 fn encode_first_occurrence<T: IntegerPType + Hash, Code: UnsignedPType>(
     array: ArrayView<'_, Primitive>,
     distinct_count: usize,
