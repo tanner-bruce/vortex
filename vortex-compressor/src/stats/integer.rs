@@ -56,6 +56,7 @@ where
     NativeValue<T>: Eq + Hash,
 {
     /// Returns the distinct values map, materializing dense counts when needed.
+    /// Map iteration order is unspecified.
     pub fn distinct_values(&self) -> Cow<'_, DistinctMap<T>> {
         match &self.distinct_values {
             DistinctValues::Dense(pairs) => {
@@ -262,6 +263,7 @@ impl ErasedStats {
     }
 
     /// Get the most commonly occurring value and its count.
+    /// The choice among equally frequent values is unspecified.
     pub fn most_frequent_value_and_count(&self) -> Option<(PValue, u32)> {
         match &self {
             ErasedStats::U8(x) => {
@@ -351,6 +353,7 @@ impl IntegerStats {
     }
 
     /// Get the most commonly occurring value and its count, if we have computed it already.
+    /// The choice among equally frequent values is unspecified.
     pub fn most_frequent_value_and_count(&self) -> Option<(PValue, u32)> {
         self.erased.most_frequent_value_and_count()
     }
@@ -586,15 +589,14 @@ where
                 counts: vec![0; range_len],
             }
         } else {
-            Self::Hashed {
-                // Neither the valid row count nor the observed range can be exceeded by
-                // the number of distinct keys.
-                values: DistinctMap::with_capacity_and_hasher(
-                    value_count.min(range_len),
-                    FxBuildHasher,
-                ),
-                peak: 0,
+            // The valid row count and range both bound the number of distinct keys.
+            // If reserving that bound fails, use the previous half-row allocation and grow
+            // only as the actual cardinality requires.
+            let mut values = DistinctMap::with_hasher(FxBuildHasher);
+            if values.try_reserve(value_count.min(range_len)).is_err() {
+                values = DistinctMap::with_capacity_and_hasher(len / 2, FxBuildHasher);
             }
+            Self::Hashed { values, peak: 0 }
         }
     }
 
@@ -808,11 +810,39 @@ mod tests {
     use vortex_session::VortexSession;
     use vortex_utils::aliases::hash_map::HashMap;
 
+    use super::DistinctCounter;
+    use super::DistinctMap;
     use super::ErasedStats;
+    use super::FxBuildHasher;
     use super::IntegerStats;
     use super::typed_int_stats;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    #[test]
+    fn test_hashed_reservation_falls_back_at_capacity_overflow() {
+        // Force a failed speculative reservation without allocating the oversized input.
+        let counter = DistinctCounter::new(0u64, u64::MAX, 64, usize::MAX);
+        let DistinctCounter::Hashed { values, .. } = counter else {
+            panic!("a wide integer range uses hashed counts");
+        };
+        let smaller = DistinctMap::<u64>::with_capacity_and_hasher(32, FxBuildHasher);
+        assert_eq!(values.capacity(), smaller.capacity());
+        assert_eq!(values.allocation_size(), smaller.allocation_size());
+    }
+
+    #[test]
+    fn test_hashed_reservation_uses_the_valid_row_bound() {
+        for valid_rows in [240, 4096] {
+            let counter = DistinctCounter::new(0u32, u32::MAX, 4096, valid_rows);
+            let DistinctCounter::Hashed { values, .. } = counter else {
+                panic!("a wide integer range uses hashed counts");
+            };
+            let expected = DistinctMap::<u32>::with_capacity_and_hasher(valid_rows, FxBuildHasher);
+            assert_eq!(values.capacity(), expected.capacity());
+            assert_eq!(values.allocation_size(), expected.allocation_size());
+        }
+    }
 
     #[test]
     fn test_naive_count_distinct_values() -> VortexResult<()> {
