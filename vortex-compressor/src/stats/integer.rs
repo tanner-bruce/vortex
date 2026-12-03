@@ -16,6 +16,8 @@ use vortex_array::expr::stats::Stat;
 use vortex_array::match_each_integer_ptype;
 use vortex_array::scalar::PValue;
 use vortex_array::scalar::Scalar;
+use vortex_buffer::Buffer;
+use vortex_buffer::BufferMut;
 use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -54,11 +56,11 @@ where
     NativeValue<T>: Eq + Hash,
 {
     /// Returns the distinct values map, materializing dense counts when needed.
+    /// Map iteration order is unspecified.
     pub fn distinct_values(&self) -> Cow<'_, DistinctMap<T>> {
         match &self.distinct_values {
             DistinctValues::Dense(pairs) => {
-                // Dictionary value order and sparse tie-breaking depend on the old map's
-                // insertion and growth history. Start empty and insert in value order.
+                // Preserve the existing tie-break when materializing dense counts.
                 let mut map = DistinctMap::default();
                 for &(value, count) in pairs {
                     map.insert(value, count);
@@ -69,7 +71,22 @@ where
         }
     }
 
-    /// Resolve the peak key in the original map order, taking the last matching key.
+    /// Produces ascending dictionary values, using the existing order of dense counts.
+    pub(crate) fn sorted_dictionary_values(&self) -> Buffer<T>
+    where
+        T: Ord,
+    {
+        match &self.distinct_values {
+            DistinctValues::Dense(pairs) => pairs.iter().map(|&(value, _)| value.0).collect(),
+            DistinctValues::Hashed(map) => {
+                let mut values: BufferMut<T> = map.keys().map(|value| value.0).collect();
+                values.as_mut_slice().sort_unstable();
+                values.freeze()
+            }
+        }
+    }
+
+    /// Resolve a peak key, taking the last match in the counter's map order.
     fn most_frequent_value(&self) -> T {
         if !self.top_value_pending {
             return self.most_frequent_value;
@@ -246,6 +263,7 @@ impl ErasedStats {
     }
 
     /// Get the most commonly occurring value and its count.
+    /// The choice among equally frequent values is unspecified.
     pub fn most_frequent_value_and_count(&self) -> Option<(PValue, u32)> {
         match &self {
             ErasedStats::U8(x) => {
@@ -335,6 +353,7 @@ impl IntegerStats {
     }
 
     /// Get the most commonly occurring value and its count, if we have computed it already.
+    /// The choice among equally frequent values is unspecified.
     pub fn most_frequent_value_and_count(&self) -> Option<(PValue, u32)> {
         self.erased.most_frequent_value_and_count()
     }
@@ -449,7 +468,7 @@ where
 
     let mut loop_state = LoopState {
         distinct: if count_distinct_values {
-            DistinctCounter::new(min, max, array.len())
+            DistinctCounter::new(min, max, array.len(), value_count)
         } else {
             DistinctCounter::Off
         },
@@ -542,7 +561,7 @@ enum DistinctCounter<T> {
     },
     /// Counts keyed by value, with the peak frequency updated during inserts.
     Hashed {
-        /// Counts in the original map's insertion and growth order.
+        /// Counts keyed by value.
         values: DistinctMap<T>,
         /// The largest count observed so far.
         peak: u32,
@@ -554,7 +573,7 @@ where
     NativeValue<T>: Eq + Hash,
 {
     /// Chooses a dense counter when the valid values span a narrow range, otherwise a hash map.
-    fn new(min: T, max: T, len: usize) -> Self {
+    fn new(min: T, max: T, len: usize, value_count: usize) -> Self {
         let range_len = match (min.to_i128(), max.to_i128()) {
             (Some(min), Some(max)) => usize::try_from(max - min + 1).unwrap_or(usize::MAX),
             _ => usize::MAX,
@@ -570,10 +589,14 @@ where
                 counts: vec![0; range_len],
             }
         } else {
-            Self::Hashed {
-                values: DistinctMap::with_capacity_and_hasher(len / 2, FxBuildHasher),
-                peak: 0,
+            // The valid row count and range both bound the number of distinct keys.
+            // If reserving that bound fails, use the previous half-row allocation and grow
+            // only as the actual cardinality requires.
+            let mut values = DistinctMap::with_hasher(FxBuildHasher);
+            if values.try_reserve(value_count.min(range_len)).is_err() {
+                values = DistinctMap::with_capacity_and_hasher(len / 2, FxBuildHasher);
             }
+            Self::Hashed { values, peak: 0 }
         }
     }
 
@@ -787,11 +810,45 @@ mod tests {
     use vortex_session::VortexSession;
     use vortex_utils::aliases::hash_map::HashMap;
 
+    use super::DistinctCounter;
+    use super::DistinctMap;
     use super::ErasedStats;
+    use super::FxBuildHasher;
     use super::IntegerStats;
     use super::typed_int_stats;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    #[test]
+    fn test_hashed_reservation_falls_back_at_capacity_overflow() {
+        // Force a failed speculative reservation without allocating the oversized input.
+        let counter = DistinctCounter::new(0u64, u64::MAX, 64, usize::MAX);
+        let DistinctCounter::Hashed { values, .. } = counter else {
+            panic!("a wide integer range uses hashed counts");
+        };
+        let smaller = DistinctMap::<u64>::with_capacity_and_hasher(32, FxBuildHasher);
+        assert_eq!(values.capacity(), smaller.capacity());
+        assert_eq!(values.allocation_size(), smaller.allocation_size());
+    }
+
+    #[test]
+    fn test_hashed_reservation_uses_the_valid_row_bound() {
+        for (rows, valid_rows) in [
+            (4_096, 240),
+            (4_096, 4_096),
+            (8_192, 8_192),
+            (8_193, 8_192),
+            (8_193, 8_193),
+        ] {
+            let counter = DistinctCounter::new(0u32, u32::MAX, rows, valid_rows);
+            let DistinctCounter::Hashed { values, .. } = counter else {
+                panic!("a wide integer range uses hashed counts");
+            };
+            let expected = DistinctMap::<u32>::with_capacity_and_hasher(valid_rows, FxBuildHasher);
+            assert_eq!(values.capacity(), expected.capacity());
+            assert_eq!(values.allocation_size(), expected.allocation_size());
+        }
+    }
 
     #[test]
     fn test_naive_count_distinct_values() -> VortexResult<()> {
