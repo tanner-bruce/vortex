@@ -833,8 +833,14 @@ mod tests {
 
     #[test]
     fn test_hashed_reservation_uses_the_valid_row_bound() {
-        for valid_rows in [240, 4096] {
-            let counter = DistinctCounter::new(0u32, u32::MAX, 4096, valid_rows);
+        for (rows, valid_rows) in [
+            (4_096, 240),
+            (4_096, 4_096),
+            (8_192, 8_192),
+            (8_193, 8_192),
+            (8_193, 8_193),
+        ] {
+            let counter = DistinctCounter::new(0u32, u32::MAX, rows, valid_rows);
             let DistinctCounter::Hashed { values, .. } = counter else {
                 panic!("a wide integer range uses hashed counts");
             };
