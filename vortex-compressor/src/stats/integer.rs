@@ -16,6 +16,8 @@ use vortex_array::expr::stats::Stat;
 use vortex_array::match_each_integer_ptype;
 use vortex_array::scalar::PValue;
 use vortex_array::scalar::Scalar;
+use vortex_buffer::Buffer;
+use vortex_buffer::BufferMut;
 use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -57,8 +59,7 @@ where
     pub fn distinct_values(&self) -> Cow<'_, DistinctMap<T>> {
         match &self.distinct_values {
             DistinctValues::Dense(pairs) => {
-                // Dictionary value order and sparse tie-breaking depend on the old map's
-                // insertion and growth history. Start empty and insert in value order.
+                // Preserve the existing tie-break when materializing dense counts.
                 let mut map = DistinctMap::default();
                 for &(value, count) in pairs {
                     map.insert(value, count);
@@ -66,6 +67,21 @@ where
                 Cow::Owned(map)
             }
             DistinctValues::Hashed(map) => Cow::Borrowed(map),
+        }
+    }
+
+    /// Produces ascending dictionary values, using the existing order of dense counts.
+    pub(crate) fn sorted_dictionary_values(&self) -> Buffer<T>
+    where
+        T: Ord,
+    {
+        match &self.distinct_values {
+            DistinctValues::Dense(pairs) => pairs.iter().map(|&(value, _)| value.0).collect(),
+            DistinctValues::Hashed(map) => {
+                let mut values: BufferMut<T> = map.keys().map(|value| value.0).collect();
+                values.as_mut_slice().sort_unstable();
+                values.freeze()
+            }
         }
     }
 
