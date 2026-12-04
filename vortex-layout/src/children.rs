@@ -83,6 +83,14 @@ pub trait LayoutChildren: 'static + Send + Sync {
 
     fn nchildren(&self) -> usize;
 
+    /// Visit every child row count in order without materializing children.
+    fn visit_child_row_counts(
+        &self,
+        visit: &mut dyn FnMut(u64) -> VortexResult<()>,
+    ) -> VortexResult<()> {
+        (0..self.nchildren()).try_for_each(|idx| visit(self.child_row_count(idx)))
+    }
+
     /// Returns `true` if the child at `idx` is known — without materializing it — to be
     /// indivisible: it registers no split boundaries strictly inside its row range (see
     /// [`VTable::is_indivisible`](crate::VTable::is_indivisible)).
@@ -152,6 +160,13 @@ impl LayoutChildren for Arc<dyn LayoutChildren> {
         self.as_ref().nchildren()
     }
 
+    fn visit_child_row_counts(
+        &self,
+        visit: &mut dyn FnMut(u64) -> VortexResult<()>,
+    ) -> VortexResult<()> {
+        self.as_ref().visit_child_row_counts(visit)
+    }
+
     fn child_is_indivisible(&self, idx: usize) -> bool {
         self.as_ref().child_is_indivisible(idx)
     }
@@ -219,14 +234,17 @@ pub(crate) struct ViewedLayoutChildren {
     layouts: LayoutRegistry,
     allow_unknown: bool,
     session: VortexSession,
-    cache: Arc<[OnceCell<LayoutRef>]>,
-    /// Per-child [`ChildTraits`] bits, the answers to [`LayoutChildren::child_is_indivisible`]
-    /// and [`LayoutChildren::child_is_pruning_passthrough`], precomputed at construction from
-    /// the flatbuffer encoding tags alone.
-    traits: Arc<[u8]>,
+    state: Option<Arc<ViewedChildState>>,
 }
 
-/// Bits of [`ViewedLayoutChildren::traits`].
+/// Shared across adapters cloned during layout deserialization.
+struct ViewedChildState {
+    len: usize,
+    cache: OnceCell<Box<[OnceCell<LayoutRef>]>>,
+    traits: OnceCell<Box<[u8]>>,
+}
+
+/// Bits computed from the flatbuffer encoding tags.
 struct ChildTraits;
 
 impl ChildTraits {
@@ -249,19 +267,47 @@ impl ViewedLayoutChildren {
         allow_unknown: bool,
         session: VortexSession,
     ) -> Self {
-        // SAFETY: guaranteed by caller
-        let fb_children = unsafe { fbl::Layout::follow(flatbuffer.as_ref(), flatbuffer_loc) }
+        // SAFETY: guaranteed by caller.
+        let len = unsafe { fbl::Layout::follow(flatbuffer.as_ref(), flatbuffer_loc) }
             .children()
-            .unwrap_or_default();
-        let cache = vec![OnceCell::new(); fb_children.len()]
-            .into_boxed_slice()
-            .into();
-        // Unknown encodings conservatively have no traits so callers fall back to
-        // materializing the child. Siblings usually share one encoding tag (a chunked column's
-        // chunks are all Flat), so the bits of the last tag seen are reused: one registry lookup
-        // per run of equal tags instead of one per child.
+            .unwrap_or_default()
+            .len();
+        Self {
+            flatbuffer,
+            flatbuffer_loc,
+            array_read_ctx,
+            layout_read_ctx,
+            layouts,
+            allow_unknown,
+            session,
+            state: (len != 0).then(|| {
+                Arc::new(ViewedChildState {
+                    len,
+                    cache: OnceCell::new(),
+                    traits: OnceCell::new(),
+                })
+            }),
+        }
+    }
+
+    fn cached_child(&self, idx: usize) -> Option<&LayoutRef> {
+        self.state.as_ref()?.cache.get()?[idx].get()
+    }
+
+    fn child_has_trait(&self, idx: usize, flag: u8) -> bool {
+        let Some(state) = self.state.as_ref().filter(|state| idx < state.len) else {
+            return false;
+        };
+        state.traits.get_or_init(|| self.compute_child_traits())[idx] & flag != 0
+    }
+
+    fn compute_child_traits(&self) -> Box<[u8]> {
+        // Unknown encodings have no traits, so callers try to materialize the child.
+        // Reuse the last tag's bits: chunked columns usually have a single child encoding.
         let mut last: Option<(u16, u8)> = None;
-        let traits = fb_children
+        self.flatbuffer()
+            .children()
+            .unwrap_or_default()
             .iter()
             .map(|child| {
                 let tag = child.encoding();
@@ -270,9 +316,10 @@ impl ViewedLayoutChildren {
                 {
                     return bits;
                 }
-                let bits = layout_read_ctx
+                let bits = self
+                    .layout_read_ctx
                     .resolve(tag)
-                    .and_then(|encoding_id| layouts.get(&encoding_id))
+                    .and_then(|encoding_id| self.layouts.get(&encoding_id))
                     .map_or(0, |encoding| {
                         let mut bits = 0;
                         if encoding.is_indivisible() {
@@ -286,18 +333,7 @@ impl ViewedLayoutChildren {
                 last = Some((tag, bits));
                 bits
             })
-            .collect::<Arc<[u8]>>();
-        Self {
-            flatbuffer,
-            flatbuffer_loc,
-            array_read_ctx,
-            layout_read_ctx,
-            layouts,
-            allow_unknown,
-            session,
-            cache,
-            traits,
-        }
+            .collect()
     }
 
     /// Return the flatbuffer layout message.
@@ -437,11 +473,14 @@ impl LayoutChildren for ViewedLayoutChildren {
     }
 
     fn child(&self, idx: usize, dtype: &DType) -> VortexResult<LayoutRef> {
-        if idx >= self.nchildren() {
+        let Some(state) = self.state.as_ref().filter(|state| idx < state.len) else {
             vortex_bail!("Child index out of bounds: {} of {}", idx, self.nchildren());
-        }
+        };
 
-        let layout_ref = self.cache[idx].get_or_try_init(|| self.build_child(idx, dtype))?;
+        let cache = state
+            .cache
+            .get_or_init(|| (0..state.len).map(|_| OnceCell::new()).collect());
+        let layout_ref = cache[idx].get_or_try_init(|| self.build_child(idx, dtype))?;
         Ok(Arc::clone(layout_ref))
     }
 
@@ -449,7 +488,7 @@ impl LayoutChildren for ViewedLayoutChildren {
         if idx >= self.nchildren() {
             vortex_bail!("Child index out of bounds: {} of {}", idx, self.nchildren());
         }
-        match self.cache[idx].get() {
+        match self.cached_child(idx) {
             Some(child) => Ok(Arc::clone(child)),
             None => self.build_child(idx, dtype),
         }
@@ -459,7 +498,7 @@ impl LayoutChildren for ViewedLayoutChildren {
         if idx >= self.nchildren() {
             vortex_bail!("Child index out of bounds: {} of {}", idx, self.nchildren());
         }
-        if let Some(child) = self.cache[idx].get() {
+        if let Some(child) = self.cached_child(idx) {
             cx.materialised(child.as_ref())
         } else {
             cx.flatbuffer(
@@ -475,7 +514,7 @@ impl LayoutChildren for ViewedLayoutChildren {
         let mut offset = 0;
         for (idx, child) in children.iter().enumerate() {
             cx.position = VisitedPosition::Positioned(cx.row_offsets().then_some(offset));
-            if let Some(cached) = self.cache[idx].get() {
+            if let Some(cached) = self.cached_child(idx) {
                 cx.materialised(cached.as_ref())?;
             } else {
                 cx.stats.batch_children += 1;
@@ -487,10 +526,12 @@ impl LayoutChildren for ViewedLayoutChildren {
     }
 
     fn cached_children(&self) -> usize {
-        self.cache
-            .iter()
-            .filter(|entry| entry.get().is_some())
-            .count()
+        self.state
+            .as_ref()
+            .and_then(|state| state.cache.get())
+            .map_or(0, |cache| {
+                cache.iter().filter(|entry| entry.get().is_some()).count()
+            })
     }
 
     fn child_row_count(&self, idx: usize) -> u64 {
@@ -504,18 +545,25 @@ impl LayoutChildren for ViewedLayoutChildren {
     }
 
     fn nchildren(&self) -> usize {
-        self.cache.len()
+        self.state.as_ref().map_or(0, |state| state.len)
+    }
+
+    fn visit_child_row_counts(
+        &self,
+        visit: &mut dyn FnMut(u64) -> VortexResult<()>,
+    ) -> VortexResult<()> {
+        self.flatbuffer()
+            .children()
+            .unwrap_or_default()
+            .iter()
+            .try_for_each(|child| visit(child.row_count()))
     }
 
     fn child_is_indivisible(&self, idx: usize) -> bool {
-        self.traits
-            .get(idx)
-            .is_some_and(|bits| bits & ChildTraits::INDIVISIBLE != 0)
+        self.child_has_trait(idx, ChildTraits::INDIVISIBLE)
     }
 
     fn child_is_pruning_passthrough(&self, idx: usize) -> bool {
-        self.traits
-            .get(idx)
-            .is_some_and(|bits| bits & ChildTraits::PRUNING_PASSTHROUGH != 0)
+        self.child_has_trait(idx, ChildTraits::PRUNING_PASSTHROUGH)
     }
 }

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 use std::sync::Arc;
+use std::sync::Barrier;
+use std::thread;
 
 use flatbuffers::FlatBufferBuilder;
 use flatbuffers::WIPOffset;
@@ -319,6 +321,35 @@ fn plugin_under_builtin_id_uses_build_fallback() -> VortexResult<()> {
     assert_eq!(stats.flatbuffer_nodes, 0);
     assert_eq!(stats.materialised_nodes, 2);
     assert_eq!(node.cached_children(), 0);
+    Ok(())
+}
+
+#[test]
+fn concurrent_child_access_shares_lazy_cache() -> VortexResult<()> {
+    let layout =
+        Raw::chunked(vec![Raw::flat(), Raw::flat()], 6).open(&crate::test::new_session(), false)?;
+    let uncached = layout.slot_uncached(0)?.expect("first chunk");
+    assert_eq!(layout.cached_children(), 0);
+
+    let ready = Barrier::new(2);
+    let (left, right) = thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            ready.wait();
+            layout.slot(0)
+        });
+        ready.wait();
+        let right = layout.slot(0);
+        (worker.join().expect("child worker"), right)
+    });
+    let left = left?.expect("first chunk");
+    let right = right?.expect("first chunk");
+    assert!(Arc::ptr_eq(&left, &right));
+    assert!(!Arc::ptr_eq(&left, &uncached));
+    assert_eq!(layout.cached_children(), 1);
+    assert!(Arc::ptr_eq(
+        &left,
+        &layout.slot_uncached(0)?.expect("retained first chunk")
+    ));
     Ok(())
 }
 
