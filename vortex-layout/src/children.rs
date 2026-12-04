@@ -15,9 +15,12 @@ use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
+use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::LayoutBuildContext;
 use crate::LayoutDeserialization;
+use crate::LayoutId;
+use crate::LayoutPluginRef;
 use crate::LayoutRef;
 use crate::VisitCx;
 use crate::VisitedPosition;
@@ -241,6 +244,8 @@ pub(crate) struct ViewedLayoutChildren {
 struct ViewedChildState {
     len: usize,
     cache: OnceCell<Box<[OnceCell<LayoutRef>]>>,
+    /// Classify traits against the registry published when this node opened.
+    trait_layouts: Arc<HashMap<LayoutId, LayoutPluginRef>>,
     traits: OnceCell<Box<[u8]>>,
 }
 
@@ -272,6 +277,14 @@ impl ViewedLayoutChildren {
             .children()
             .unwrap_or_default()
             .len();
+        let state = (len != 0).then(|| {
+            Arc::new(ViewedChildState {
+                len,
+                cache: OnceCell::new(),
+                trait_layouts: layouts.snapshot(),
+                traits: OnceCell::new(),
+            })
+        });
         Self {
             flatbuffer,
             flatbuffer_loc,
@@ -280,13 +293,7 @@ impl ViewedLayoutChildren {
             layouts,
             allow_unknown,
             session,
-            state: (len != 0).then(|| {
-                Arc::new(ViewedChildState {
-                    len,
-                    cache: OnceCell::new(),
-                    traits: OnceCell::new(),
-                })
-            }),
+            state,
         }
     }
 
@@ -298,10 +305,13 @@ impl ViewedLayoutChildren {
         let Some(state) = self.state.as_ref().filter(|state| idx < state.len) else {
             return false;
         };
-        state.traits.get_or_init(|| self.compute_child_traits())[idx] & flag != 0
+        let traits = state
+            .traits
+            .get_or_init(|| self.compute_child_traits(state));
+        traits[idx] & flag != 0
     }
 
-    fn compute_child_traits(&self) -> Box<[u8]> {
+    fn compute_child_traits(&self, state: &ViewedChildState) -> Box<[u8]> {
         // Unknown encodings have no traits, so callers try to materialize the child.
         // Reuse the last tag's bits: chunked columns usually have a single child encoding.
         let mut last: Option<(u16, u8)> = None;
@@ -319,7 +329,7 @@ impl ViewedLayoutChildren {
                 let bits = self
                     .layout_read_ctx
                     .resolve(tag)
-                    .and_then(|encoding_id| self.layouts.get(&encoding_id))
+                    .and_then(|encoding_id| state.trait_layouts.get(&encoding_id))
                     .map_or(0, |encoding| {
                         let mut bits = 0;
                         if encoding.is_indivisible() {
