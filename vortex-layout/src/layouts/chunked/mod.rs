@@ -11,6 +11,7 @@ use vortex_array::dtype::DType;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
@@ -154,14 +155,17 @@ impl Layout<Chunked> {
 }
 
 fn chunk_offsets(children: &dyn LayoutChildren) -> VortexResult<Vec<u64>> {
-    let mut offsets = Vec::with_capacity(children.nchildren() + 1);
-    offsets.push(0u64);
-    for idx in 0..children.nchildren() {
-        offsets.push(
-            offsets[idx]
-                .checked_add(children.child_row_count(idx))
-                .ok_or_else(|| vortex_err!("Chunked child row counts overflow"))?,
-        );
-    }
+    let len = children.nchildren();
+    let mut offsets = Vec::with_capacity(len + 1);
+    let mut end = 0u64;
+    offsets.push(end);
+    children.visit_child_row_counts(&mut |rows| {
+        end = end
+            .checked_add(rows)
+            .ok_or_else(|| vortex_err!("Chunked child row counts overflow"))?;
+        offsets.push(end);
+        Ok(())
+    })?;
+    vortex_ensure_eq!(offsets.len() - 1, len, "Chunked child count mismatch");
     Ok(offsets)
 }

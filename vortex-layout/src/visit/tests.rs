@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 use std::sync::Arc;
+use std::sync::Barrier;
+use std::thread;
 
 use flatbuffers::FlatBufferBuilder;
 use flatbuffers::WIPOffset;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::StructFields;
+use vortex_array::expr::root;
 use vortex_array::flatbuffers::FlatBuffer;
+use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use super::*;
@@ -17,9 +21,11 @@ use crate::LayoutReaderRef;
 use crate::LayoutRef;
 use crate::VTable;
 use crate::layout_from_flatbuffer_with_options;
+use crate::layouts::chunked::Chunked;
 use crate::layouts::chunked::ChunkedLayout;
 use crate::layouts::struct_::Struct;
 use crate::segments::SegmentSource;
+use crate::segments::TestSegments;
 use crate::session::LayoutSession;
 use crate::session::LayoutSessionExt;
 
@@ -252,6 +258,55 @@ impl VTable for ReplacementFlat {
         Err(vortex_err!("test-only plugin"))
     }
 }
+fn viewed_chunk_with_replaced_flat() -> VortexResult<(VortexSession, LayoutRef)> {
+    let session = crate::test::new_session();
+    session
+        .layouts()
+        .register(&ReplacementFlat as &dyn crate::LayoutPlugin);
+    let layout = Raw::chunked(vec![Raw::flat()], 3).open(&session, false)?;
+    let child = layout.slot(0)?.expect("first chunk");
+    assert!(child.as_opt::<ReplacementFlat>().is_some());
+    assert_eq!(layout.cached_children(), 1);
+
+    // Replace the plugin before the parent first asks for encoding traits.
+    session
+        .layouts()
+        .register(&Flat as &dyn crate::LayoutPlugin);
+    Ok((session, layout))
+}
+
+#[test]
+fn viewed_child_traits_use_open_time_registry() -> VortexResult<()> {
+    let (_, layout) = viewed_chunk_with_replaced_flat()?;
+    let children = layout.as_::<Chunked>().children();
+    assert_eq!(
+        (
+            children.child_is_indivisible(0),
+            children.child_is_pruning_passthrough(0),
+        ),
+        (false, false),
+        "traits must describe the cached ReplacementFlat"
+    );
+    Ok(())
+}
+
+#[test]
+fn viewed_child_traits_preserve_cached_reader_error() -> VortexResult<()> {
+    let (session, layout) = viewed_chunk_with_replaced_flat()?;
+    let reader = layout.new_reader(
+        "test".into(),
+        Arc::new(TestSegments::default()),
+        &session,
+        &Default::default(),
+    )?;
+    let filter = root().bind(layout.dtype())?;
+    let Err(error) = reader.pruning_evaluation(&(0..3), &filter, Mask::new_true(3)) else {
+        panic!("pruning skipped the cached replacement's reader error");
+    };
+    assert!(error.to_string().contains("test-only plugin"), "{error}");
+    Ok(())
+}
+
 #[test]
 fn builtin_under_another_wire_id_fails_like_deserialize() -> VortexResult<()> {
     // `deserialize` requires the plugin's own ID to equal the wire ID before anything else, so
@@ -319,6 +374,35 @@ fn plugin_under_builtin_id_uses_build_fallback() -> VortexResult<()> {
     assert_eq!(stats.flatbuffer_nodes, 0);
     assert_eq!(stats.materialised_nodes, 2);
     assert_eq!(node.cached_children(), 0);
+    Ok(())
+}
+
+#[test]
+fn concurrent_child_access_shares_lazy_cache() -> VortexResult<()> {
+    let layout =
+        Raw::chunked(vec![Raw::flat(), Raw::flat()], 6).open(&crate::test::new_session(), false)?;
+    let uncached = layout.slot_uncached(0)?.expect("first chunk");
+    assert_eq!(layout.cached_children(), 0);
+
+    let ready = Barrier::new(2);
+    let (left, right) = thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            ready.wait();
+            layout.slot(0)
+        });
+        ready.wait();
+        let right = layout.slot(0);
+        (worker.join().expect("child worker"), right)
+    });
+    let left = left?.expect("first chunk");
+    let right = right?.expect("first chunk");
+    assert!(Arc::ptr_eq(&left, &right));
+    assert!(!Arc::ptr_eq(&left, &uncached));
+    assert_eq!(layout.cached_children(), 1);
+    assert!(Arc::ptr_eq(
+        &left,
+        &layout.slot_uncached(0)?.expect("retained first chunk")
+    ));
     Ok(())
 }
 
