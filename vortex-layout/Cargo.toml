@@ -113,3 +113,7 @@ workspace = true
 
 [package.metadata.cargo-shear]
 ignored = ["uuid"]
+
+[[bench]]
+name = "chunked_open"
+harness = false
